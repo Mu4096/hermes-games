@@ -1,0 +1,984 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>詠唱リング</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #07060f; touch-action: none; overscroll-behavior: none;
+    user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
+  canvas { display: block; position: fixed; left: 0; top: 0; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+'use strict';
+
+// ================= 定数 =================
+// 属性（リング上の並び順 = 色番号）
+const COLORS = [[255, 84, 64], [64, 150, 255], [70, 225, 120], [255, 214, 60]];
+const ELEM_NAMES = ['火', '水', '風', '雷'];
+const BG_TOP = '#0b0920', BG_BOTTOM = '#05040c';
+const PAD_BG = '#14102a';
+const TEXT_COLOR = '#f2ecff';
+const SUB_COLOR = '#b9addf';
+
+// 盤面・リング
+const PAD_RATIO = 0.2;            // スマホ用操作パッドの高さ（画面比）
+const RING_RATIO = 0.26;          // 盤面の短辺に対するリング半径
+const RING_THICK = 0.17;          // リングの太さ（半径比）
+const BULLET_SIZE = 0.085;        // 弾の半径（リング半径比）
+const HIT_D = 1 + RING_THICK / 2; // 弾がリング外縁に届く距離（リング半径比）
+
+// 操作
+const KEY_ROT_SPEED = 4.0;        // キー押しっぱなしの回転速度 rad/s
+const DRAG_PX_PER_TURN_MAX = 520;  // ドラッグで1回転に必要な最大px
+const DRAG_PX_PER_TURN_RATIO = 0.85; // 画面幅に対する1回転のドラッグ量
+
+// 難易度（elapsed = 開始からの秒数）
+const TRAVEL_BASE = 3.0, TRAVEL_GROW = 0.012, TRAVEL_MIN = 1.15; // 弾が出現位置からリングに届くまでの秒数
+const INTERVAL_BASE = 2.2, INTERVAL_GROW = 0.012, INTERVAL_MIN = 0.75; // 出現間隔（拍。半拍単位で進める）
+const BPM_BASE = 100, BPM_GROW = 0.15, BPM_MAX = 140;
+const MIXED_SCORE = 3000, MIXED_TIME = 60, MIXED_PROB = 0.3;
+const SPIRAL_TIME = 20, SPIRAL_PROB = 0.2;
+const SPIRAL_BASE = 5, SPIRAL_MAX = 9, SPIRAL_GAP = 0.5;   // 連弾の数と間隔（拍）
+const SPIRAL_STEP_MIN = 20, SPIRAL_STEP_MAX = 30;         // 連弾の角度ずれ（度）
+const DOUBLE_TIME = 45, DOUBLE_PROB = 0.3;                // 2発同時
+const DOUBLE_GROW_TIME = 100, DOUBLE_GROW = 0.003, DOUBLE_PROB_MAX = 0.7; // 100秒以降は2発同時の確率を少しずつ上げる
+const BOUNDARY_DEG = 12;
+
+// スコア・ゲージ
+const LIFE_MAX = 5;
+const CATCH_SCORE = 100, COMBO_STEP = 10, MULT_STEP = 0.5, MULT_MAX = 4;
+const GAUGE_MAX = 100, GAUGE_PER_CATCH = 5;
+const BOMB_PT = 150, BOMB_MULT_PER = 0.3;
+
+// 曲の段階
+const STAGE_UP = 10, STAGE_MAX = 4;
+const STAGE_NAMES = ['序奏', '鼓動', '低音', '分散和音', '主旋律'];
+
+// その他
+const DT_MAX = 0.05;
+const RESULT_GUARD = 0.8;   // 結果画面で誤タップを防ぐ秒数
+const DYING_TIME = 1.2;
+const HI_KEY = 'eisho-ring-hiscore';
+
+// 大魔法の技名
+const NAME_A = ['終焉ノ', '蒼穹穿ツ', '紅蓮纏ウ', '星屑散ラス', '天ヲ裂ク', '万象統ベル', '深淵ヨリ来タル',
+  '黎明告ゲル', '永劫ノ', '虚空断ツ', '千年響ク', '運命紡グ', '神域侵ス', '黄昏染メル', '夢幻ノ'];
+const NAME_B = ['雷霆', '詠唱式', '大魔陣', '聖歌', '煉獄', '氷河', '嵐律', '光輪', '終曲', '竜咆',
+  '天球儀', '雷鳴輪舞', '封印術', '星環', '鎮魂歌'];
+const NAME_C = ['・第七楽章', '・零', '・極', '・改', '・終式', '・第三変奏', '・真打', '・壱ノ型', '・無限',
+  '・神楽', '・開闢', '・終ノ節', '・第九番', '・覚醒', '・絶唱'];
+
+// 音楽（Am - F - C - G）
+const CHORD_ROOTS = [57, 53, 48, 55];
+const CHORD_TONES = [[0, 3, 7], [0, 4, 7], [0, 4, 7], [0, 4, 7]];
+const PENTA = [0, 3, 5, 7, 10];
+const MELODY = [ // 8分音符×8×4小節。ペンタトニックの番号、-1は休符
+  7, -1, 8, 7, 6, -1, 5, -1,
+  6, 5, 3, -1, 5, 6, 7, -1,
+  7, 8, 10, -1, 8, 7, 6, -1,
+  6, 7, 8, 6, 5, -1, -1, -1];
+
+// ================= ユーティリティ =================
+const TAU = Math.PI * 2;
+const QUARTER = TAU / 4;
+const rgba = (c, a) => `rgba(${c[0]},${c[1]},${c[2]},${a})`;
+const normA = a => ((a % TAU) + TAU) % TAU;
+const rand = (a, b) => a + Math.random() * (b - a);
+const randInt = n => Math.floor(Math.random() * n);
+const pick = arr => arr[randInt(arr.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const penta = i => 57 + PENTA[i % 5] + 12 * Math.floor(i / 5);
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+
+// ================= 画面・レイアウト =================
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+let padVisible = window.matchMedia && matchMedia('(pointer: coarse)').matches;
+const L = {}; // レイアウト情報
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 3);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  L.padH = padVisible ? Math.round(H * PAD_RATIO) : 0;
+  L.boardH = H - L.padH;
+  // パッド下端の余白（システムのジェスチャー操作と競合しないよう、ボタンと案内を上に寄せる）
+  L.padGap = padVisible ? Math.round(clamp(H * 0.03, 10, 28)) : 0;
+  L.fs = clamp(Math.min(W, H) * 0.04, 12, 20);
+  L.narrow = W < 600; // 狭い画面ではゲージを HUD の3行目に置く
+  L.hud = L.fs * (L.narrow ? 5 : 3.6);
+  L.cx = W / 2;
+  L.cy = L.hud + (L.boardH - L.hud) / 2;
+  L.R = Math.max(20, Math.min(W, L.boardH - L.hud) * RING_RATIO);
+  const padIn = L.padH - L.padGap;
+  const br = Math.max(1, Math.min(padIn * 0.4, W * 0.13));
+  L.bomb = padVisible ? { x: W - br - W * 0.05, y: L.boardH + padIn / 2, r: br } : null;
+}
+window.addEventListener('resize', resize);
+
+// 弾の出現距離（リング半径比）。角度によらず一定にし、どの方向からも同じ速さに見せる。
+// 盤面（HUD の下〜パッドの上）の短辺に収まる距離にする
+function spawnDist() {
+  const half = Math.min(W / 2, (L.boardH - L.hud) / 2);
+  return Math.max(HIT_D + 0.5, half / L.R + BULLET_SIZE * 1.5);
+}
+
+// 装飾用の星とルーン（起動時に生成）
+const STARS = Array.from({ length: 90 }, () => ({ x: Math.random(), y: Math.random(), r: rand(0.4, 1.6), p: rand(0, TAU) }));
+const RUNES = Array.from({ length: 12 }, () => {
+  const segs = [[0, -0.5, 0, 0.5]]; // 縦の幹
+  for (let k = 0; k < 2; k++) {
+    const y = rand(-0.4, 0.3);
+    segs.push([0, y, Math.random() < 0.5 ? -0.35 : 0.35, y + rand(-0.3, 0.3)]);
+  }
+  return segs;
+});
+
+// ================= 音 =================
+let ac = null, master = null, noiseBuf = null;
+let nextStepT = 0, stepN = 0;
+
+function initAudio() {
+  if (!ac) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ac = new AC();
+    master = ac.createGain();
+    master.gain.value = 0.55;
+    const comp = ac.createDynamicsCompressor();
+    master.connect(comp); comp.connect(ac.destination);
+    noiseBuf = ac.createBuffer(1, Math.floor(ac.sampleRate * 1.5), ac.sampleRate);
+    const d = noiseBuf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  if (ac.state === 'suspended') ac.resume();
+}
+
+// 単音。opt.atk = 立ち上がり秒, opt.cut = ローパスの周波数
+function tone(freq, t, dur, type, vol, opt = {}) {
+  const o = ac.createOscillator(), g = ac.createGain();
+  const atk = opt.atk || 0.008;
+  o.type = type; o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + atk);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(dur, atk + 0.02));
+  let node = o;
+  if (opt.cut) {
+    const f = ac.createBiquadFilter();
+    f.type = 'lowpass'; f.frequency.value = opt.cut;
+    o.connect(f); node = f;
+  }
+  node.connect(g); g.connect(master);
+  o.start(t); o.stop(t + dur + 0.05);
+}
+
+function noise(t, dur, vol, type, freq) {
+  const s = ac.createBufferSource(), f = ac.createBiquadFilter(), g = ac.createGain();
+  s.buffer = noiseBuf;
+  f.type = type; f.frequency.value = freq;
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  s.connect(f); f.connect(g); g.connect(master);
+  s.start(t); s.stop(t + dur + 0.05);
+}
+
+function kick(t) {
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'sine';
+  o.frequency.setValueAtTime(150, t);
+  o.frequency.exponentialRampToValueAtTime(45, t + 0.12);
+  g.gain.setValueAtTime(0.8, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.28);
+  o.connect(g); g.connect(master);
+  o.start(t); o.stop(t + 0.3);
+}
+
+// 16分音符1つ分を鳴らす
+function playStep(n, t) {
+  const s = n % 16, bar = Math.floor(n / 16) % 4;
+  const root = CHORD_ROOTS[bar], tones = CHORD_TONES[bar];
+  const sl = 60 / bpm / 4;
+  if (s === 0) tones.forEach(iv => tone(mtof(root + iv), t, sl * 16, 'triangle', 0.05, { atk: 0.4 }));
+  if (stage >= 1) {
+    if (s === 0 || s === 8 || s === 10) kick(t);
+    if (s === 4 || s === 12) noise(t, 0.16, 0.22, 'bandpass', 1800);
+    if (s % 2 === 0) noise(t, 0.04, 0.07, 'highpass', 7000);
+  }
+  if (stage >= 2 && [0, 3, 6, 8, 11, 14].includes(s)) {
+    const oct = (s === 6 || s === 14) ? 12 : 0;
+    tone(mtof(root - 12 + oct), t, sl * 1.8, 'sawtooth', 0.11, { cut: 650 });
+  }
+  if (stage >= 3) {
+    const iv = tones[[0, 1, 2, 1][s % 4]] + (s >= 8 ? 12 : 0);
+    tone(mtof(root + 12 + iv), t, sl * 1.2, 'square', 0.03, { cut: 2600 });
+  }
+  if (stage >= 4 && s % 2 === 0) {
+    const m = MELODY[bar * 8 + s / 2];
+    if (m >= 0) tone(mtof(penta(m)), t, sl * 3, 'triangle', 0.11, { atk: 0.02 });
+  }
+}
+
+function scheduleMusic() {
+  if (!ac || state !== 'play' || dyingT > 0) return;
+  const now = ac.currentTime;
+  if (nextStepT < now - 0.05) nextStepT = now + 0.05; // タブ復帰時に溜まった音を一気に鳴らさない
+  while (nextStepT < now + 0.12) {
+    playStep(stepN, nextStepT);
+    nextStepT += 60 / bpm / 4;
+    stepN++;
+  }
+}
+
+function sfxCatch(c, boundary) {
+  if (!ac) return;
+  const t = ac.currentTime, f = mtof(penta(5 + Math.min(c - 1, 14)));
+  tone(f, t, 0.4, 'sine', 0.22);
+  tone(f * 2, t, 0.2, 'triangle', 0.05);
+  if (boundary) tone(f * 1.5, t + 0.06, 0.4, 'sine', 0.15);
+}
+function sfxMiss() {
+  if (!ac) return;
+  const t = ac.currentTime;
+  tone(110, t, 0.4, 'sawtooth', 0.2, { cut: 700 });
+  tone(78, t + 0.05, 0.45, 'square', 0.12, { cut: 500 });
+}
+function sfxBomb() {
+  if (!ac) return;
+  const t = ac.currentTime;
+  noise(t, 1.4, 0.35, 'lowpass', 1200);
+  [0, 3, 7, 12, 15, 19, 24].forEach((iv, i) => tone(mtof(57 + iv), t + i * 0.05, 1.2, 'triangle', 0.1));
+}
+function sfxStart() {
+  if (!ac) return;
+  const t = ac.currentTime;
+  [0, 2, 4].forEach((p, i) => tone(mtof(penta(5 + p)), t + i * 0.08, 0.3, 'sine', 0.15));
+}
+
+// ================= ゲーム状態 =================
+let state = 'title'; // title | play | result
+let ringAngle = 0, score = 0, combo = 0, maxCombo = 0, life = LIFE_MAX, gauge = 0;
+let stage = 0, stageProg = 0, elapsed = 0, bpm = BPM_BASE, beatT = 0, spawnAcc = 0;
+let bullets = [], queue = [], particles = [], texts = [], flash = [0, 0, 0, 0];
+let shake = 0, hurt = 0, bombFx = 0, bombShow = null, bestBomb = null;
+let dyingT = 0, resultT = 0, gTime = 0, newHi = false;
+let hiScore = 0;
+try { hiScore = +(localStorage.getItem(HI_KEY) || 0) || 0; } catch (e) { hiScore = 0; }
+const keys = { left: false, right: false };
+
+function startGame() {
+  initAudio();
+  state = 'play';
+  ringAngle = 0; score = 0; combo = 0; maxCombo = 0; life = LIFE_MAX; gauge = 0;
+  stage = 0; stageProg = 0; elapsed = 0; bpm = BPM_BASE; beatT = 0;
+  spawnAcc = INTERVAL_BASE - 1; // 最初の弾は早めに
+  bullets = []; queue = []; particles = []; texts = []; flash = [0, 0, 0, 0];
+  shake = 0; hurt = 0; bombFx = 0; bombShow = null; bestBomb = null;
+  dyingT = 0; newHi = false;
+  drag = null; tapStart = null; keys.left = keys.right = false; // 前のプレイの入力を持ち越さない
+  if (ac) { nextStepT = ac.currentTime + 0.1; stepN = 0; }
+  sfxStart();
+}
+
+function toResult() {
+  state = 'result'; resultT = 0;
+  drag = null; keys.left = keys.right = false;
+  if (score > hiScore) {
+    hiScore = score; newHi = true;
+    try { localStorage.setItem(HI_KEY, String(hiScore)); } catch (e) { /* 保存できなくても続行 */ }
+  }
+}
+
+// ---------- 弾の出現 ----------
+const travelTime = () => Math.max(TRAVEL_MIN, TRAVEL_BASE - elapsed * TRAVEL_GROW);
+const spawnInterval = () => Math.max(INTERVAL_MIN, INTERVAL_BASE - elapsed * INTERVAL_GROW);
+
+function addBullet(a, c1, c2) {
+  const t = travelTime();
+  bullets.push({ a: normA(a), c1, c2, rem: t, travel: t });
+}
+
+// 半拍ごとに呼ぶ。発火時は間隔ぶんだけ引くので、平均の間隔が spawnInterval() どおりになる
+function onHalfBeat() {
+  spawnAcc += 0.5;
+  const iv = spawnInterval();
+  if (spawnAcc < iv) return;
+  spawnAcc -= iv;
+  const mixedOK = score >= MIXED_SCORE || elapsed >= MIXED_TIME;
+  const r = Math.random();
+  if (elapsed >= SPIRAL_TIME && r < SPIRAL_PROB) {
+    // 連弾（螺旋）：同色の弾が角度をずらして続けて来る
+    const n = Math.min(SPIRAL_MAX, SPIRAL_BASE + Math.floor(elapsed / 60));
+    const step = (Math.random() < 0.5 ? -1 : 1) * rand(SPIRAL_STEP_MIN, SPIRAL_STEP_MAX) * Math.PI / 180;
+    const a0 = rand(0, TAU), c = randInt(4), beat = 60 / bpm;
+    for (let i = 0; i < n; i++) queue.push({ wait: i * beat * SPIRAL_GAP, a: a0 + step * i, c1: c, c2: -1 });
+    spawnAcc -= n * SPIRAL_GAP; // 連弾が出終わるまで次の出現を待たせる
+  } else if (mixedOK && r < SPIRAL_PROB + MIXED_PROB) {
+    // 混色弾：リングで隣り合う2色
+    const c = randInt(4);
+    addBullet(rand(0, TAU), c, (c + 1) % 4);
+  } else {
+    const a = rand(0, TAU), c = randInt(4);
+    addBullet(a, c, -1);
+    const dp = Math.min(DOUBLE_PROB_MAX, DOUBLE_PROB + Math.max(0, elapsed - DOUBLE_GROW_TIME) * DOUBLE_GROW);
+    if (elapsed >= DOUBLE_TIME && Math.random() < dp) {
+      // 2発同時：必ず両方受け止められる角度と色の組み合わせにする
+      const k = 1 + randInt(3);
+      addBullet(a + k * QUARTER + rand(-0.25, 0.25), (c + k) % 4, -1);
+    }
+  }
+}
+
+function updateSpawner(dt) {
+  beatT += dt;
+  const half = 60 / bpm / 2;
+  while (beatT >= half) { beatT -= half; onHalfBeat(); }
+  for (let i = queue.length - 1; i >= 0; i--) {
+    const q = queue[i];
+    q.wait -= dt;
+    if (q.wait <= 0) { addBullet(q.a, q.c1, q.c2); queue.splice(i, 1); }
+  }
+}
+
+// ---------- 判定 ----------
+function bulletD(b) {
+  return HIT_D + (b.rem / b.travel) * (spawnDist() - HIT_D);
+}
+
+function judge(b) {
+  const rel = normA(b.a - ringAngle);
+  const idx = Math.floor(rel / QUARTER) % 4;
+  const off = rel - idx * QUARTER;
+  let ok = idx === b.c1 || idx === b.c2;
+  let boundary = false;
+  if (b.c2 >= 0) {
+    const bd = BOUNDARY_DEG * Math.PI / 180;
+    let nb = -1;
+    if (off < bd) nb = (idx + 3) % 4;
+    else if (off > QUARTER - bd) nb = (idx + 1) % 4;
+    if (nb >= 0 && ((idx === b.c1 && nb === b.c2) || (idx === b.c2 && nb === b.c1))) { ok = true; boundary = true; }
+  }
+  const x = L.cx + Math.cos(b.a) * L.R * HIT_D, y = L.cy + Math.sin(b.a) * L.R * HIT_D;
+  if (ok) onCatch(idx, boundary, x, y, b);
+  else onMiss(x, y);
+}
+
+function onCatch(idx, boundary, x, y, b) {
+  combo++;
+  maxCombo = Math.max(maxCombo, combo);
+  const mult = Math.min(MULT_MAX, 1 + Math.floor(combo / COMBO_STEP) * MULT_STEP);
+  const pts = Math.round(CATCH_SCORE * mult * (boundary ? 2 : 1));
+  score += pts;
+  gauge = Math.min(GAUGE_MAX, gauge + GAUGE_PER_CATCH * (boundary ? 2 : 1));
+  flash[idx] = 1;
+  if (boundary) {
+    flash[b.c1] = 1; flash[b.c2] = 1;
+    popText('境界受け!', x, y - L.fs * 1.4, [255, 255, 255], L.fs * 1.4);
+  }
+  popText('+' + pts, x, y, COLORS[idx], L.fs);
+  burst(x, y, COLORS[idx], boundary ? 22 : 12);
+  sfxCatch(combo, boundary);
+  if (stage < STAGE_MAX) {
+    stageProg++;
+    if (stageProg >= STAGE_UP) {
+      stage++; stageProg = 0;
+      popText('♪ ' + STAGE_NAMES[stage] + 'が加わった', L.cx, L.cy - L.R * 1.45, [230, 210, 255], L.fs * 1.1);
+    }
+  }
+}
+
+function onMiss(x, y) {
+  life--;
+  combo = 0;
+  if (stage > 0) popText('♪ 曲が一段階戻った', L.cx, L.cy - L.R * 1.45, [255, 150, 150], L.fs);
+  stage = Math.max(0, stage - 1);
+  stageProg = 0;
+  shake = 0.35; hurt = 1;
+  burst(x, y, [255, 60, 60], 16);
+  popText('ダメージ', x, y, [255, 90, 90], L.fs * 1.1);
+  sfxMiss();
+  if (life <= 0) {
+    dyingT = DYING_TIME;
+    for (const ob of bullets) {
+      const d = bulletD(ob);
+      burst(L.cx + Math.cos(ob.a) * d * L.R, L.cy + Math.sin(ob.a) * d * L.R, [200, 200, 220], 6);
+    }
+    bullets = []; queue = [];
+  }
+}
+
+// ---------- 大魔法 ----------
+function castBomb() {
+  if (state !== 'play' || dyingT > 0 || gauge < GAUGE_MAX) return;
+  if (bullets.length === 0 && queue.length === 0) return; // 消す弾がないときはゲージを使わない
+  const n = bullets.length + queue.length; // 出現待ちの連弾も消して数に入れる
+  queue = [];
+  const mult = 1 + n * BOMB_MULT_PER;
+  const pts = Math.round(n * BOMB_PT * mult);
+  for (const b of bullets) {
+    const d = bulletD(b);
+    const x = L.cx + Math.cos(b.a) * d * L.R, y = L.cy + Math.sin(b.a) * d * L.R;
+    burst(x, y, COLORS[b.c1], 10);
+  }
+  bullets = [];
+  score += pts;
+  gauge = 0;
+  const name = pick(NAME_A) + pick(NAME_B) + pick(NAME_C);
+  bombShow = { name, n, mult, pts, t: 2.4 };
+  if (!bestBomb || pts > bestBomb.pts) bestBomb = { name, pts };
+  bombFx = 1; shake = 0.3;
+  sfxBomb();
+}
+
+// ---------- エフェクト ----------
+function burst(x, y, c, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, TAU), sp = rand(40, 220);
+    particles.push({ x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rand(0.3, 0.7), max: 0.7, c, s: rand(1.5, 3.5) });
+  }
+}
+function popText(text, x, y, c, size) {
+  texts.push({ text, x, y, c, size, life: 1.0 });
+}
+function updateEffects(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= 0.94; p.vy *= 0.94;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = texts.length - 1; i >= 0; i--) {
+    const t = texts[i];
+    t.life -= dt; t.y -= 30 * dt;
+    if (t.life <= 0) texts.splice(i, 1);
+  }
+  for (let i = 0; i < 4; i++) flash[i] = Math.max(0, flash[i] - dt * 3);
+  shake = Math.max(0, shake - dt);
+  hurt = Math.max(0, hurt - dt * 2);
+  bombFx = Math.max(0, bombFx - dt * 1.2);
+  if (bombShow) { bombShow.t -= dt; if (bombShow.t <= 0) bombShow = null; }
+}
+
+// ================= 更新 =================
+function update(dt) {
+  gTime += dt;
+  updateEffects(dt);
+  if (state === 'title') { ringAngle += dt * 0.4; return; }
+  if (state === 'result') { resultT += dt; ringAngle += dt * 0.3; return; }
+
+  if (dyingT > 0) {
+    dyingT -= dt;
+    if (dyingT <= 0) toResult();
+    return;
+  }
+  const rot = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  ringAngle += rot * KEY_ROT_SPEED * dt;
+  elapsed += dt;
+  bpm = Math.min(BPM_MAX, BPM_BASE + elapsed * BPM_GROW);
+  updateSpawner(dt);
+  for (let i = bullets.length - 1; i >= 0; i--) {
+    const b = bullets[i];
+    b.rem -= dt;
+    if (b.rem <= 0) {
+      bullets.splice(i, 1);
+      judge(b);
+      if (dyingT > 0) break;
+    }
+  }
+  scheduleMusic();
+}
+
+// ================= 描画 =================
+function fitFont(text, size, maxW, weight = 'bold') {
+  let s = size;
+  ctx.font = `${weight} ${s}px sans-serif`;
+  while (s > 8 && ctx.measureText(text).width > maxW) {
+    s -= 1;
+    ctx.font = `${weight} ${s}px sans-serif`;
+  }
+  return s;
+}
+
+function drawText(text, x, y, size, color, opt = {}) {
+  ctx.textAlign = opt.align || 'center';
+  ctx.textBaseline = 'middle';
+  fitFont(text, size, opt.maxW || W * 0.92, opt.weight || 'bold');
+  if (opt.glow) { ctx.shadowColor = opt.glow; ctx.shadowBlur = opt.blur || 14; }
+  ctx.fillStyle = color;
+  ctx.fillText(text, x, y);
+  ctx.shadowBlur = 0;
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, BG_TOP); g.addColorStop(1, BG_BOTTOM);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  for (const s of STARS) {
+    ctx.fillStyle = `rgba(220,210,255,${0.25 + 0.25 * Math.sin(gTime * 1.5 + s.p)})`;
+    ctx.fillRect(s.x * W, s.y * H, s.r, s.r);
+  }
+}
+
+function polyPath(n, r, rot, k = 1) {
+  ctx.beginPath();
+  for (let i = 0; i <= n; i++) {
+    const a = rot + (i * k % n) * TAU / n;
+    const x = Math.cos(a) * r, y = Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+}
+function circlePath(r) {
+  ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.stroke();
+}
+
+// 魔法陣。st = 曲の段階（模様が増える）
+function drawMagicCircle(cx, cy, R, ang, st) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  const th = R * RING_THICK;
+  const line = 'rgba(225,215,255,0.45)';
+  ctx.lineWidth = Math.max(1, R * 0.012);
+  ctx.strokeStyle = line;
+
+  // 段階4：外周の円と八芒星
+  if (st >= 4) {
+    ctx.save();
+    ctx.rotate(-gTime * 0.25);
+    ctx.strokeStyle = 'rgba(255,240,200,0.35)';
+    circlePath(R * 1.32);
+    polyPath(8, R * 1.2, 0, 3);
+    ctx.fillStyle = 'rgba(255,240,200,0.6)';
+    for (let i = 0; i < 24; i++) {
+      const a = i * TAU / 24;
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * R * 1.32, Math.sin(a) * R * 1.32, i % 3 ? 1.5 : 3, 0, TAU);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 4色の区画
+  ctx.lineWidth = th;
+  for (let i = 0; i < 4; i++) {
+    const c = COLORS[i], f = flash[i];
+    ctx.strokeStyle = rgba(c, 0.72 + 0.28 * f);
+    ctx.shadowColor = rgba(c, 1);
+    ctx.shadowBlur = 8 + f * 28;
+    ctx.beginPath();
+    ctx.arc(0, 0, R, ang + i * QUARTER + 0.015, ang + (i + 1) * QUARTER - 0.015);
+    ctx.stroke();
+  }
+  ctx.shadowBlur = 0;
+  // 区画の文字
+  ctx.fillStyle = 'rgba(10,5,20,0.7)';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `bold ${Math.max(10, th * 0.72)}px sans-serif`;
+  for (let i = 0; i < 4; i++) {
+    const a = ang + i * QUARTER + QUARTER / 2;
+    ctx.fillText(ELEM_NAMES[i], Math.cos(a) * R, Math.sin(a) * R);
+  }
+
+  // 内側の模様
+  ctx.lineWidth = Math.max(1, R * 0.012);
+  ctx.strokeStyle = line;
+  circlePath(R * 0.8);
+  if (st >= 1) polyPath(4, R * 0.78, ang * 0.5 + gTime * 0.3);
+  if (st >= 2) {
+    ctx.strokeStyle = 'rgba(180,220,255,0.45)';
+    polyPath(3, R * 0.74, -gTime * 0.4);
+    polyPath(3, R * 0.74, -gTime * 0.4 + Math.PI);
+  }
+  if (st >= 3) {
+    ctx.strokeStyle = 'rgba(255,220,180,0.5)';
+    circlePath(R * 0.63); circlePath(R * 0.45);
+    const rot = gTime * 0.2;
+    for (let i = 0; i < RUNES.length; i++) {
+      const a = rot + i * TAU / RUNES.length;
+      ctx.save();
+      ctx.translate(Math.cos(a) * R * 0.54, Math.sin(a) * R * 0.54);
+      ctx.rotate(a + Math.PI / 2);
+      const s = R * 0.12;
+      ctx.beginPath();
+      for (const g of RUNES[i]) { ctx.moveTo(g[0] * s, g[1] * s); ctx.lineTo(g[2] * s, g[3] * s); }
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+  if (st >= 4) {
+    ctx.strokeStyle = 'rgba(255,255,220,0.5)';
+    polyPath(5, R * 0.42, -gTime * 0.5, 2);
+  }
+  ctx.restore();
+}
+
+function drawCaster(cx, cy, R) {
+  const s = R * 0.17;
+  const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, s * 2.2);
+  g.addColorStop(0, 'rgba(255,240,255,0.5)');
+  g.addColorStop(1, 'rgba(255,240,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(cx, cy, s * 2.2, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#e8ddff';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - s * 0.4);
+  ctx.lineTo(cx + s * 0.7, cy + s);
+  ctx.lineTo(cx - s * 0.7, cy + s);
+  ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx, cy - s * 0.65, s * 0.35, 0, TAU); ctx.fill();
+}
+
+function drawBullets() {
+  const r = L.R * BULLET_SIZE;
+  for (const b of bullets) {
+    const d = bulletD(b);
+    const ca = Math.cos(b.a), sa = Math.sin(b.a);
+    const x = L.cx + ca * d * L.R, y = L.cy + sa * d * L.R;
+    const c1 = COLORS[b.c1];
+    ctx.globalAlpha = clamp((b.travel - b.rem) / 0.2, 0, 1); // 盤面の内側で出現する弾はフェードインさせる
+    // 尾
+    ctx.strokeStyle = rgba(c1, 0.3);
+    ctx.lineWidth = r * 1.2;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + ca * r * 3.5, y + sa * r * 3.5); ctx.stroke();
+    ctx.lineCap = 'butt';
+    ctx.shadowColor = rgba(c1, 1); ctx.shadowBlur = 14;
+    if (b.c2 < 0) {
+      ctx.fillStyle = rgba(c1, 1);
+      ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+    } else {
+      // 混色弾：進行方向に沿って左右2色に塗り分け。リングと同じく時計回りに c1 → c2 の順に並べる
+      ctx.fillStyle = rgba(c1, 1);
+      ctx.beginPath(); ctx.arc(x, y, r * 1.15, b.a + Math.PI, b.a + TAU); ctx.closePath(); ctx.fill();
+      ctx.fillStyle = rgba(COLORS[b.c2], 1);
+      ctx.beginPath(); ctx.arc(x, y, r * 1.15, b.a, b.a + Math.PI); ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(x, y, r * 1.15, 0, TAU); ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath(); ctx.arc(x, y, r * 0.35, 0, TAU); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawEffects() {
+  for (const p of particles) {
+    ctx.fillStyle = rgba(p.c, clamp(p.life / p.max, 0, 1));
+    ctx.fillRect(p.x - p.s / 2, p.y - p.s / 2, p.s, p.s);
+  }
+  for (const t of texts) {
+    ctx.globalAlpha = clamp(t.life * 1.5, 0, 1);
+    drawText(t.text, t.x, t.y, t.size, rgba(t.c, 1), { glow: 'rgba(0,0,0,0.8)', blur: 6 });
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawHUD() {
+  const fs = L.fs, pad = Math.max(10, W * 0.025);
+  const row1 = fs * 1.2, row2 = fs * 2.5, sideW = L.narrow ? W * 0.46 : W * 0.3;
+  // スコア・コンボ
+  drawText('SCORE ' + score, pad, row1, fs * 1.2, TEXT_COLOR, { align: 'left', maxW: sideW });
+  const mult = Math.min(MULT_MAX, 1 + Math.floor(combo / COMBO_STEP) * MULT_STEP);
+  drawText(combo + ' コンボ  ×' + mult.toFixed(1), pad, row2, fs * 0.9, combo >= 10 ? '#ffe28a' : SUB_COLOR, { align: 'left', maxW: sideW });
+  // ライフ
+  let hearts = '';
+  for (let i = 0; i < LIFE_MAX; i++) hearts += i < life ? '♥' : '♡';
+  drawText(hearts, W - pad, row1, fs * 1.2, '#ff7a8a', { align: 'right', maxW: sideW });
+  // 曲の段階
+  drawText('曲：' + STAGE_NAMES[stage] + ' (' + (stage + 1) + '/5)', W - pad, row2, fs * 0.85, '#d8c8ff', { align: 'right', maxW: sideW });
+  // 詠唱ゲージ（バーの上に文字を重ねる）
+  const gw = L.narrow ? W - pad * 2 : Math.min(W * 0.34, 340), gh = fs * 1.3;
+  const gx = W / 2 - gw / 2, gy = L.narrow ? fs * 3.3 : (row1 + row2) / 2 - gh / 2;
+  const full = gauge >= GAUGE_MAX;
+  L.gaugeRect = { x: gx, y: gy - 6, w: gw, h: gh + 12 };
+  roundRect(gx, gy, gw, gh, gh / 2);
+  ctx.fillStyle = 'rgba(255,255,255,0.1)'; ctx.fill();
+  if (gauge > 0) {
+    roundRect(gx, gy, Math.max(gh, gw * gauge / GAUGE_MAX), gh, gh / 2);
+    const pulse = full ? 0.6 + 0.4 * Math.sin(gTime * 8) : 0.6;
+    ctx.fillStyle = full ? `rgba(255,220,110,${pulse})` : 'rgba(150,110,255,0.6)';
+    ctx.fill();
+  }
+  const label = full ? (padVisible ? '大魔法 準備完了！ ボタンをタップ' : '大魔法 準備完了！ Space / Enter') : '詠唱ゲージ';
+  drawText(label, W / 2, gy + gh / 2, fs * 0.8, '#ffffff', { maxW: gw * 0.94, glow: 'rgba(0,0,0,0.9)', blur: 4 });
+}
+
+function drawPad() {
+  if (!padVisible) return;
+  const y0 = L.boardH;
+  ctx.fillStyle = PAD_BG;
+  ctx.fillRect(0, y0, W, L.padH);
+  ctx.strokeStyle = 'rgba(200,180,255,0.35)';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, y0); ctx.lineTo(W, y0); ctx.stroke();
+  const b = L.bomb;
+  const areaW = b.x - b.r - 10;
+  drawText('◀  左右にドラッグで回転  ▶', areaW / 2, b.y, L.fs, 'rgba(220,210,255,0.55)', { maxW: areaW * 0.95 });
+  // 大魔法ボタン
+  const full = gauge >= GAUGE_MAX;
+  ctx.fillStyle = full ? `rgba(255,230,130,${0.35 + 0.25 * Math.sin(gTime * 8)})` : 'rgba(255,255,255,0.06)';
+  ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+  ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU); ctx.stroke();
+  ctx.strokeStyle = full ? '#fff0a0' : '#b896ff';
+  ctx.beginPath(); ctx.arc(b.x, b.y, b.r, -Math.PI / 2, -Math.PI / 2 + TAU * gauge / GAUGE_MAX); ctx.stroke();
+  drawText('大魔法', b.x, b.y, b.r * 0.42, full ? '#fffbe0' : 'rgba(220,210,255,0.5)', { maxW: b.r * 1.6 });
+}
+
+function drawBombShow() {
+  if (bombFx > 0) {
+    const rr = (1 - bombFx) * Math.max(W, H);
+    ctx.strokeStyle = `rgba(255,250,220,${bombFx})`;
+    ctx.lineWidth = 6 + 30 * bombFx;
+    ctx.beginPath(); ctx.arc(L.cx, L.cy, rr, 0, TAU); ctx.stroke();
+    ctx.fillStyle = `rgba(255,250,230,${bombFx * 0.35})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+  if (!bombShow) return;
+  const t = bombShow.t, a = clamp(t / 0.5, 0, 1);
+  const scale = 1 + Math.max(0, t - 2.0) * 1.5;
+  ctx.globalAlpha = a;
+  const y = L.cy - L.R * 0.1;
+  drawText(bombShow.name, L.cx, y, Math.min(W * 0.09, 56) * scale, '#fff8e0', { maxW: W * 0.94, glow: '#ffb84a', blur: 24 });
+  drawText(bombShow.n + '発消去  ×' + bombShow.mult.toFixed(1) + '  +' + bombShow.pts, L.cx, y + L.fs * 2.4, L.fs * 1.2, '#ffe9a8', { glow: 'rgba(0,0,0,0.8)', blur: 8 });
+  ctx.globalAlpha = 1;
+}
+
+// タイトル・結果画面の配置。文字のまとまりを先に置き、残りの高さに魔法陣を収める（R = 0 なら魔法陣なし）
+function menuLayout() {
+  const M = {};
+  let top; // 魔法陣を置ける上端
+  if (state === 'title') {
+    M.fs = Math.min(L.fs, H / 22);
+    M.ts = Math.min(W * 0.13, 76, H * 0.1);
+    M.titleY = M.fs * 0.8 + M.ts * 0.6;
+    M.subY = M.titleY + M.ts * 0.6 + M.fs * 0.9;
+    M.blockTop = H - M.fs * 13.4; // 説明6行・ハイスコア・スタート
+    top = M.subY + M.fs;
+  } else {
+    M.fs = Math.min(L.fs, H / 25.5);
+    const blockH = M.fs * 24.6;
+    M.blockTop = H - blockH - M.fs * 0.5;
+    top = M.fs * 0.5;
+    if ((M.blockTop - top) / 2.8 < 18) M.blockTop = Math.max(0, (H - blockH) / 2);
+  }
+  const R = Math.min(W * 0.3, (M.blockTop - top) / 2.8); // 2.8 = 段階4の外周（半径の1.32倍）＋余白
+  M.R = R >= 18 ? R : 0;
+  M.cy = (top + M.blockTop) / 2;
+  return M;
+}
+
+function drawTitle(M) {
+  ctx.fillStyle = 'rgba(5,4,15,0.6)';
+  ctx.fillRect(0, 0, W, H);
+  const fs = M.fs;
+  drawText('詠唱リング', W / 2, M.titleY, M.ts, '#f6efff', { glow: '#a070ff', blur: 26 });
+  drawText('― 色を合わせて、飛来する詠唱を受け止めろ ―', W / 2, M.subY, fs, SUB_COLOR);
+  const lines = [
+    ['飛んでくる弾と同じ色の区画で受け止めよう', '#ffffff'],
+    ['2色の弾はどちらの色でもOK。境目で受けると2倍', SUB_COLOR],
+    ['PC：← → / A・D / マウスドラッグで回転', SUB_COLOR],
+    ['　　ゲージ満タンで Space・Enter で大魔法', SUB_COLOR],
+    ['スマホ：下のパッドを左右にドラッグで回転', SUB_COLOR],
+    ['　　　　右の「大魔法」ボタンで大魔法', SUB_COLOR],
+  ];
+  let y = M.blockTop + fs * 0.75;
+  for (const [s, c] of lines) {
+    drawText(s, W / 2, y, fs, c, { weight: 'normal' });
+    y += fs * 1.5;
+  }
+  y += fs * 0.5;
+  drawText('HIGH SCORE ' + hiScore, W / 2, y, fs * 1.1, '#ffe28a');
+  ctx.globalAlpha = 0.6 + 0.4 * Math.sin(gTime * 4);
+  drawText('タップ / クリック / Space でスタート', W / 2, y + fs * 2.2, fs * 1.2, '#ffffff', { glow: '#a070ff' });
+  ctx.globalAlpha = 1;
+}
+
+function drawResult(M) {
+  ctx.fillStyle = 'rgba(5,4,15,0.78)';
+  ctx.fillRect(0, 0, W, H);
+  const fs = M.fs;
+  let y = M.blockTop + fs * 1.1;
+  drawText('詠唱終了', W / 2, y, fs * 2, '#f6efff', { glow: '#a070ff', blur: 20 });
+  y += fs * 3;
+  drawText('SCORE', W / 2, y, fs, SUB_COLOR);
+  y += fs * 2;
+  drawText(String(score), W / 2, y, fs * 3, '#ffffff', { glow: '#8060ff' });
+  y += fs * 2.6;
+  drawText('最大コンボ ' + maxCombo, W / 2, y, fs * 1.2, TEXT_COLOR);
+  y += fs * 1.8;
+  drawText('ハイスコア ' + hiScore + (newHi ? '  NEW!' : ''), W / 2, y, fs * 1.2, newHi ? '#ffe28a' : TEXT_COLOR);
+  y += fs * 2.6;
+  drawText('このプレイ最強の大魔法', W / 2, y, fs, SUB_COLOR);
+  y += fs * 2.4;
+  if (bestBomb) {
+    drawText(bestBomb.name, W / 2, y, Math.min(W * 0.09, 54, fs * 2.4), '#fff8e0', { glow: '#ffb84a', blur: 22, maxW: W * 0.94 });
+    y += fs * 2.2;
+    drawText('+' + bestBomb.pts, W / 2, y, fs, '#ffe9a8');
+  } else {
+    drawText('（大魔法なし）', W / 2, y, fs * 1.5, 'rgba(220,210,255,0.6)');
+    y += fs * 2.2;
+  }
+  // もう一回ボタン
+  const bw = Math.min(W * 0.6, 260), bh = fs * 3;
+  const by = y + fs * 2;
+  const ready = resultT > RESULT_GUARD;
+  roundRect(W / 2 - bw / 2, by, bw, bh, bh / 2);
+  ctx.fillStyle = ready ? `rgba(160,112,255,${0.55 + 0.2 * Math.sin(gTime * 4)})` : 'rgba(160,112,255,0.25)';
+  ctx.fill();
+  drawText('もう一回', W / 2, by + bh / 2, fs * 1.4, '#ffffff');
+  drawText('Space / Enter / タップ', W / 2, by + bh + fs * 1.2, fs * 0.9, SUB_COLOR);
+}
+
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawBackground();
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-1, 1) * shake * 14, rand(-1, 1) * shake * 14);
+
+  const M = state === 'play' ? null : menuLayout();
+  if (state === 'play') {
+    ctx.save();
+    ctx.beginPath(); ctx.rect(0, L.hud, W, L.boardH - L.hud); ctx.clip(); // 弾とエフェクトは HUD とパッドに重ねない
+    drawMagicCircle(L.cx, L.cy, L.R, ringAngle, stage);
+    drawCaster(L.cx, L.cy, L.R);
+    drawBullets();
+    drawEffects();
+    ctx.restore();
+  } else {
+    // タイトル・結果は全段階の魔法陣を飾りとして回す
+    if (M.R > 0) {
+      drawMagicCircle(W / 2, M.cy, M.R, ringAngle, STAGE_MAX);
+      drawCaster(W / 2, M.cy, M.R);
+    }
+    drawEffects();
+  }
+  ctx.restore();
+
+  if (state === 'play') {
+    if (hurt > 0) {
+      ctx.fillStyle = `rgba(255,30,50,${hurt * 0.3})`;
+      ctx.fillRect(0, 0, W, L.boardH);
+    }
+    drawBombShow();
+    drawHUD();
+    drawPad();
+    if (dyingT > 0) {
+      ctx.fillStyle = `rgba(0,0,0,${(1 - dyingT / DYING_TIME) * 0.6})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+  } else if (state === 'title') {
+    drawTitle(M);
+  } else {
+    drawResult(M);
+  }
+}
+
+// ================= 入力 =================
+let drag = null; // { id, x }
+let tapStart = null; // タッチでのスタート待ち。Chrome ではタッチの pointerdown で音を有効にできないので pointerup で開始する
+const dragSens = () => TAU / Math.min(DRAG_PX_PER_TURN_MAX, W * DRAG_PX_PER_TURN_RATIO);
+const inRect = (x, y, r) => r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  initAudio();
+  const touch = e.pointerType !== 'mouse';
+  if (touch !== padVisible) { padVisible = touch; resize(); }
+  if (state !== 'play') {
+    if (state === 'result' && resultT <= RESULT_GUARD) return;
+    if (touch) tapStart = e.pointerId; else startGame(); // マウスの pointerdown はユーザー操作として扱われる
+    return;
+  }
+  const x = e.clientX, y = e.clientY;
+  if (gauge >= GAUGE_MAX) {
+    if (L.bomb && Math.hypot(x - L.bomb.x, y - L.bomb.y) < L.bomb.r * 1.2) { castBomb(); return; }
+    if (inRect(x, y, L.gaugeRect)) { castBomb(); return; }
+  }
+  if (touch && y < L.boardH) return; // タッチは下部パッド内でのみドラッグ開始（マウスはどこでも）
+  if (!drag) {
+    drag = { id: e.pointerId, x };
+    try { cv.setPointerCapture(e.pointerId); } catch (err) { /* 取れなくても動く */ }
+  }
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.x;
+  drag.x = e.clientX;
+  if (state === 'play' && dyingT <= 0) ringAngle += dx * dragSens();
+});
+function endDrag(e) {
+  if (drag && e.pointerId === drag.id) drag = null;
+  initAudio(); // スマホでは pointerup がユーザー操作として扱われるので、ここでも音を有効にする
+  if (tapStart !== e.pointerId) return;
+  tapStart = null;
+  if (e.type === 'pointerup' && state !== 'play') startGame();
+}
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+cv.addEventListener('contextmenu', e => e.preventDefault());
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+document.addEventListener('dblclick', e => e.preventDefault());
+
+window.addEventListener('keydown', e => {
+  const k = e.code;
+  initAudio(); // タブ復帰後などに音が止まっていても、回転キーで再開できるようにする
+  if (k === 'ArrowLeft' || k === 'KeyA') { keys.left = true; e.preventDefault(); return; }
+  if (k === 'ArrowRight' || k === 'KeyD') { keys.right = true; e.preventDefault(); return; }
+  if (k === 'Space' || k === 'Enter' || k === 'NumpadEnter') {
+    e.preventDefault();
+    if (e.repeat) return;
+    if (state === 'title') startGame();
+    else if (state === 'result') { if (resultT > RESULT_GUARD) startGame(); }
+    else castBomb();
+  }
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'ArrowLeft' || e.code === 'KeyA') keys.left = false;
+  if (e.code === 'ArrowRight' || e.code === 'KeyD') keys.right = false;
+});
+window.addEventListener('blur', () => { keys.left = keys.right = false; drag = null; });
+document.addEventListener('visibilitychange', () => {
+  if (!ac) return;
+  if (document.hidden) ac.suspend(); else ac.resume();
+});
+
+// ================= メインループ =================
+let lastT = performance.now();
+function frame(now) {
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  dt = clamp(dt, 0, DT_MAX); // 背景タブから戻ったときに dt が暴れないようにする
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
