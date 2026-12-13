@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>hermes-games</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#111418;color:#e8e8e8}
+main{max-width:640px;margin:0 auto;padding:24px 16px}
+h1{font-size:1.4rem;margin:0 0 4px}
+p.sub{color:#9aa;margin:0 0 20px;font-size:.9rem}
+ul{list-style:none;padding:0;margin:0}
+li a{display:block;padding:14px 16px;margin-bottom:10px;background:#1c2128;border-radius:10px;color:inherit;text-decoration:none}
+li a:hover{background:#252c35}
+.no{color:#6cf;font-size:.8rem}.t{font-weight:bold;font-size:1.05rem}.d{color:#9aa;font-size:.85rem;margin-top:4px}
+.empty{color:#9aa}
+</style></head><body><main>
+<h1>hermes-games</h1>
+<p class="sub">3日に1本、新しいゲームが増えます。</p>
+<ul id="games">
+<!-- GAMES: 新しいゲームはこの行の下に追加する（新しいものが上） -->
+</ul>
+<p class="empty" id="empty">まだゲームはありません。</p>
+<script>if(document.querySelectorAll('#games li').length)document.getElementById('empty').remove()</script>
+</main></body></html>
