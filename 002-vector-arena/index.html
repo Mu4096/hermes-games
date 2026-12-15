@@ -19,7 +19,10 @@
   - 巻き戻しは、このターンにスキルか移動後の 1 歩を使ったときだけ押せる（移動だけなら何度でもやり直せるため）
   - ボス戦の増援は毎回「レーザー機＋（突進機か爆弾機）」。レーザーを誘導してボスを撃たせる攻略を軸にするため（盾機はコアに群がって長期戦になりやすい）
   - 増援予告はコア・自機・ボスの隣をなるべく避ける（ボスが自分の爆弾で勝手に傷つかないように）
-  - ランク基準：S 7500 / A 5500 / B 3000（AI で試算したクリア時の得点 5200〜9500 に合わせて調整）
+  - 防衛コアは装甲が厚く、どの攻撃でも受けるダメージは 1。最大 HP 2（W3・W5 クリアで +1）、W4 の予算 8。
+    突進機・レーザー機は「コアの方が自機より 2 マス以上近いとき」だけ、盾機は「コアの方が近いとき」だけコアを狙う（同距離なら自機）。
+    「どう動いてもコアが削られる」局面を各ターン 10% 以下に抑えつつ、AI のクリア率（2手読み 65〜85%・貪欲 20〜45%）に合わせた
+  - ランク基準：S 8100 / A 7000 / B 4000（2手読み AI のクリア時の中央値付近が A、上位 1/4 が S）
 -->
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#06110f">
@@ -52,18 +55,22 @@ const isMirror = (t) => t === MS || t === MB;
 
 const ETYPES = {
   rusher: { name: '突進機', hp: 2, cost: 2, color: '#ff8a2b', desc: 'HP2・予告方向へ直進し、当たった相手に2ダメージ' },
-  laser:  { name: 'レーザー機', hp: 2, cost: 2, color: '#ff4fd8', desc: 'HP2・直線上の全ユニットとコアに2ダメージ（敵にも当たる）' },
+  laser:  { name: 'レーザー機', hp: 2, cost: 2, color: '#ff4fd8', desc: 'HP2・直線上の全ユニットに2ダメージ（敵にも当たる。コアは1）' },
   bomb:   { name: '爆弾機', hp: 2, cost: 1, color: '#ffd93b', desc: 'HP2・次の敵フェーズで自爆し十字5マスに2ダメージ' },
   shield: { name: '盾機', hp: 3, cost: 3, color: '#7f9cff', desc: 'HP3・隣の1マスに2ダメージ。正面からの押す・引くを無効' },
   boss:   { name: 'オーバーロード', hp: 8, cost: 99, color: '#ff2e4d', desc: 'HP8・縦か横の直線レーザー2ダメージ。押す・引く・入れ替え無効' },
 };
 const ENEMY_KINDS = ['rusher', 'laser', 'bomb', 'shield'];
 const SPAWN_TABLE = { 3: ['rusher', 'bomb'], 4: ['rusher', 'laser', 'bomb'], 5: ['rusher', 'laser', 'bomb', 'shield'] };
-const BUDGET = { 3: 5, 4: 7, 5: 9 };
+const BUDGET = { 3: 5, 4: 8, 5: 9 };
+// 防衛コア：受けるダメージは攻撃の種類によらず 1。最大 HP は AI の試算
+// （2手読みのクリア率 65〜85%、貪欲 20〜45%、コア被弾が不可避な局面 各ターン 10% 以下）から 2 に決めた
+const CORE_HP = 3, CORE_DMG = 1;
 const KILL_PTS = { ff: 300, collide: 200, fall: 150, direct: 50 };
 const KILL_LABEL = { ff: '同士討ち', collide: '衝突撃破', fall: '落下', direct: '撃破' };
-// ランク基準：AI の試算（クリア時 5200〜9500 点、中央値 6900）から、S 7500 / A 5500 / B 3000 に調整
-const RANKS = [['S', 7500], ['A', 5500], ['B', 3000], ['C', 0]];
+// ランク基準：2手読み AI 120 ランの試算（クリア時 q25 6590 / 中央値 7530 / q75 8090）から、
+// 中央値付近が A、上位 1/4 が S になるよう S 8100 / A 7000 / B 4000 に調整
+const RANKS = [['S', 8100], ['A', 7000], ['B', 4000], ['C', 0]];
 const RANK_ORDER = { S: 4, A: 3, B: 2, C: 1, '': 0 };
 
 const SKILLS = [
@@ -188,7 +195,7 @@ function blankState() {
   return {
     v: 1, seed: 0, daily: null, wave: 0, turn: 1, maxTurns: 4, tut: -1,
     tiles: new Array(N * N).fill(FLOOR),
-    core: { type: 'core', id: 'core', x: -1, y: -1, hp: 4, max: 4 },
+    core: { type: 'core', id: 'core', x: -1, y: -1, hp: CORE_HP, max: CORE_HP },
     player: { type: 'player', id: 0, x: 0, y: 0, hp: 5, max: 5, face: 0 },
     enemies: [], spawns: [], spawnPlan: [], nextId: 1,
     parts: [],
@@ -258,7 +265,7 @@ function trace(s, x, y, d, mode, selfId) {
     const u = unitAt(s, nx, ny);
     if (u && u.id !== selfId) {
       if (mode === 'rush') { end = { k: 'unit', x: nx, y: ny, u }; break; }
-      hits.push(u);
+      if (hits.indexOf(u) < 0) hits.push(u);   // 反射で同じユニットを 2 回通っても命中は 1 回
     }
     if (t === PIT && mode === 'rush') { cells.push({ x: nx, y: ny }); end = { k: 'pit', x: nx, y: ny }; break; }
     cells.push({ x: nx, y: ny });
@@ -300,6 +307,7 @@ function dmg(s, ctx, u, amount, src, killKind) {
   }
   if (u.type === 'core') {
     if (u.x < 0 || u.hp <= 0) return;
+    amount = CORE_DMG;                         // コアは装甲が厚く、どの攻撃でも 1 ダメージ
     if (has(s, 'fuse') && !s.fuseUsed) {
       s.fuseUsed = true;
       ev.push({ t: 'negate', id: 'core', x: u.x, y: u.y, part: 'fuse' });
@@ -322,6 +330,7 @@ function kill(s, ctx, e, kind) {
   if (i < 0) return;
   s.enemies.splice(i, 1);
   ctx.chain++;
+  ctx.fx = (ctx.fx || 0) + 1;
   const n = ctx.chain;
   const pts = canScore(s) ? KILL_PTS[kind] * n : 0;
   addScore(s, ctx, pts);
@@ -338,7 +347,8 @@ function collide(s, ctx, a, b, ox, oy, dir) {
   const pts = canScore(s) ? 20 * Math.max(1, ctx.chain) : 0;
   addScore(s, ctx, pts);
   s.stats.collisions++;
-  ctx.ev.push({ t: 'collide', id: a.id, x: a.x, y: a.y, ox, oy, dir, with: b ? b.id : 'wall', pts, chain: ctx.chain });
+  ctx.fx = (ctx.fx || 0) + 1;                // 演出用の連鎖数（衝突・撃破のたびに +1。得点には使わない）
+  ctx.ev.push({ t: 'collide', id: a.id, x: a.x, y: a.y, ox, oy, dir, with: b ? b.id : 'wall', pts, chain: ctx.chain, n: ctx.fx });
   dmg(s, ctx, a, cd, 'collide', 'collide');
   if (b) dmg(s, ctx, b, cd, 'collide', 'collide');
 }
@@ -514,8 +524,8 @@ function resolve(state, action) {
     const m = moveTargets(s).find((c) => c.x === action.x && c.y === action.y);
     if (!m) return fail('move');
     const p = s.player;
-    if (s.skillUsed) s.stepUsed = true;
     if (m.x !== p.x || m.y !== p.y) {
+      if (s.skillUsed) s.stepUsed = true;     // 0 歩の移動ではステッピングモーターを消費しない
       const path = shortestPath(s, p.x, p.y, m.x, m.y) || [[p.x, p.y], [m.x, m.y]];
       const a = path[path.length - 2], b = path[path.length - 1];
       const f = dirOf(b[0] - a[0], b[1] - a[1]);
@@ -577,7 +587,20 @@ function doRush(s, ctx, e) {
   for (let i = 0; i <= lastIdx; i++) path.push([tr.cells[i].x, tr.cells[i].y]);
   stop = path[path.length - 1];
   const hit = (tr.end.k === 'unit' || tr.end.k === 'core') ? [tr.end.x, tr.end.y] : null;
-  ctx.ev.push({ t: 'rush', id: e.id, path, hit, end: tr.end.k });
+  // 演出用の軌跡：ミラーも通って衝突の手前まで走り、跳ね返って停止マスへ戻る
+  const anim = [[e.x, e.y]];
+  for (const c of tr.cells) anim.push([c.x, c.y]);
+  const last = anim[anim.length - 1];
+  const from = [last[0], last[1]];                        // 衝突（または壁）の 1 つ手前のマス
+  if (tr.end.k !== 'pit') {
+    anim.push([lerp(last[0], tr.end.x, 0.3), lerp(last[1], tr.end.y, 0.3)]);
+    for (let i = tr.cells.length - 1; i > lastIdx; i--) anim.push(i - 1 >= 0 ? [tr.cells[i - 1].x, tr.cells[i - 1].y] : [e.x, e.y]);
+    if (tr.cells.length - 1 === lastIdx) anim.push([stop[0], stop[1]]);
+  }
+  const mirrors = [];
+  tr.cells.forEach((c, i) => { if (c.m) mirrors.push({ i: i + 1, x: c.x, y: c.y }); });
+  const bump = tr.end.k !== 'pit' ? tr.cells.length + 1 : -1;  // anim の中で衝突する点の番号
+  ctx.ev.push({ t: 'rush', id: e.id, path: anim, stop, hit, from, mirrors, bump, end: tr.end.k });
   e.x = stop[0]; e.y = stop[1];
   if (tr.end.k === 'pit') {
     ctx.ev.push({ t: 'fall', id: e.id, x: e.x, y: e.y });
@@ -741,8 +764,12 @@ function aiPlan(s, ev, e, forcePlayer) {
     e.dir = -1;
     return;
   }
+  // ターゲット：「どう動いてもコアが削られる」局面を減らすため、自機を優先する。
+  // 盾機はコアの方が近いときだけ（同距離なら自機）。突進機・レーザー機は遠くからコアを撃てて
+  // 自機が止めに行けないことが多いので、コアの方が 2 マス以上近いときだけコアを狙う
   let tgt = s.player;
-  if (s.core.x >= 0 && !forcePlayer && man(e, s.core) <= man(e, s.player)) tgt = s.core;
+  const coreBias = e.type === 'shield' ? 1 : 2;
+  if (s.core.x >= 0 && !forcePlayer && man(e, s.core) + coreBias <= man(e, s.player)) tgt = s.core;
   if (e.type === 'rusher' || e.type === 'laser') {
     for (let d = 0; d < 4; d++) if (reaches(s, e, e.x, e.y, d, tgt)) { e.dir = d; e.face = d; return; }
     for (let md = 0; md < 4; md++) {
@@ -918,6 +945,7 @@ function rollBoard(rng, wave) {
     const t = opts[rint(rng, opts.length)];
     types.push(t); rem -= ETYPES[t].cost;
   }
+  if (rem > 0) return null;                  // 予算を使い切れない構成は作り直す
   const enemies = [];
   for (const t of types) {
     const fc = freeCells((c) => man(c, player) >= 2 && man(c, core) >= 2);
@@ -1105,8 +1133,8 @@ function intentShape(s, e) {
   } else if (e.type === 'rusher') {
     const tr = trace(s, e.x, e.y, e.dir, 'rush', e.id);
     const pts = cellPts(e, tr);
-    if (tr.end.k === 'pit' || tr.end.k === 'unit' || tr.end.k === 'core') pts.push([tr.end.x, tr.end.y]);
-    else { let last = null; for (let i = tr.cells.length - 1; i >= 0; i--) if (!tr.cells[i].m) { last = tr.cells[i]; break; } pts.push(last ? [last.x, last.y] : [e.x, e.y]); }
+    // 壁・盤外で止まるときも、壁の境目まで線を引く（ミラーの直後が壁でも折り返さない。目の前が壁なら短い矢印）
+    pts.push([tr.end.x, tr.end.y]);
     out.lines.push({ kind: 'rush', pts, end: tr.end.k });
     if (tr.end.k === 'unit' || tr.end.k === 'core') out.marks.push([tr.end.x, tr.end.y]);
   } else if (e.type === 'shield') {
@@ -1136,7 +1164,7 @@ function randomTestState(rng, i) {
   run.parts = shuffle(PARTS.map((p) => p.id), rng).slice(0, rint(rng, 7));
   run.player.max = 5 + (run.parts.indexOf('battery') >= 0 ? 2 : 0);
   run.player.hp = 1 + rint(rng, run.player.max);
-  run.core.hp = 1 + rint(rng, 4);
+  run.core.hp = 1 + rint(rng, CORE_HP);
   let s = stateFromBoard(run, b, wave);
   s.turn = 1 + rint(rng, 3);
   s = prepPhase(s).state;
@@ -1211,7 +1239,7 @@ const STORE = {
   },
   set(k, v) { try { if (typeof localStorage !== 'undefined') localStorage.setItem('va002_' + k, JSON.stringify(v)); } catch (e) { /* 容量超過などは無視 */ } },
 };
-const DEF_SETTINGS = { sfx: true, bgm: true, speed: 1, tutDone: false, tutSeen: false, skipTut: true };
+const DEF_SETTINGS = { sfx: true, bgm: true, speed: 1, tutDone: false, tutSeen: false, skipTut: false };
 const DEF_RECORDS = { high: 0, bestRank: '', clears: 0, runs: 0, maxChain: 0, ffTotal: 0, daily: {} };
 const settings = STORE.get('settings', DEF_SETTINGS);
 const records = STORE.get('records', DEF_RECORDS);
@@ -1248,7 +1276,9 @@ const AU = {
   // 最初のユーザー操作で呼ぶ（Android 対策）
   resume() {
     this.init();
-    if (this.ctx && this.ctx.state === 'suspended') { try { this.ctx.resume(); } catch (e) { /* 無視 */ } }
+    if (this.ctx && this.ctx.state === 'suspended') {
+      try { const pr = this.ctx.resume(); if (pr && pr.then) pr.then(() => BGM.ensure()).catch(() => {}); } catch (e) { /* 無視 */ }
+    }
     BGM.ensure();
   },
   tone(f, t0, dur, type, vol, f2, dest, attack) {
@@ -1279,8 +1309,14 @@ const AU = {
     s.start(t0, this.nOff); s.stop(t0 + dur + 0.03);
   },
   sfx(name, a) {
-    if (!this.ctx || !settings.sfx || this.ctx.state !== 'running') return;
-    try { if (SFX[name]) SFX[name](this.ctx.currentTime + 0.005, a || 0); } catch (e) { /* 無視 */ }
+    if (!this.ctx || !settings.sfx || FX.silent || !SFX[name]) return;
+    const play = () => { try { if (this.ctx.state === 'running' && settings.sfx) SFX[name](this.ctx.currentTime + 0.005, a || 0); } catch (e) { /* 無視 */ } };
+    // resume は非同期なので、初回タップ直後などはまだ suspended のことがある。そのときは再開を待って鳴らす
+    if (this.ctx.state === 'suspended') {
+      try { const pr = this.ctx.resume(); if (pr && pr.then) pr.then(play).catch(() => {}); } catch (e) { /* 無視 */ }
+      return;
+    }
+    play();
   },
 };
 const SFX = {
@@ -1317,6 +1353,7 @@ const SFX = {
   negate(t) { [0, 5, 12].forEach((iv, i) => AU.tone(mf(84 + iv), t + i * 0.03, 0.18, 'sine', 0.06)); },
   rotate(t) { AU.tone(600, t, 0.12, 'triangle', 0.06, 950); },
   clank(t) { AU.tone(950, t, 0.08, 'square', 0.06, 700); AU.noise(t, 0.06, 0.1, 'highpass', 4000); },
+  mirror(t) { AU.tone(2600, t, 0.07, 'triangle', 0.05, 1900); AU.tone(3900, t + 0.01, 0.05, 'sine', 0.03); },
   rewind(t) { AU.tone(1300, t, 0.32, 'sawtooth', 0.045, 180); AU.tone(650, t, 0.32, 'square', 0.02, 90); },
   turn(t) { AU.tone(440, t, 0.06, 'square', 0.045); AU.tone(330, t + 0.07, 0.08, 'square', 0.045); },
   clear(t) { [0, 4, 7, 12, 16, 19, 24].forEach((iv, i) => AU.tone(mf(67 + iv), t + i * 0.07, 0.26, 'square', 0.055)); },
@@ -1394,6 +1431,11 @@ function resetPlayUI() {
   G.sel = null; G.pv = null; G.overlay = null; G.focusId = null; G.info = null; G.pressInfo = false;
   G.threat = null; G.threatKey = null; G.cursor.on = false; G.tutOutcome = null; G.busy = false;
   FX.q = []; FX.cur = null; FX.disp = null; FX.done = null; FX.tw = {}; FX.fallP = {}; FX.actId = null; FX.acted = new Set();
+  // 前の画面の演出やヒットストップを持ち越さない
+  FX.parts = []; FX.pops = []; FX.texts = []; FX.beams = []; FX.flashes = []; FX.rings = []; FX.ghosts = []; FX.slashes = [];
+  FX.flash = {}; FX.spawnIn = {}; FX.hitstop = 0; FX.shake = 0; FX.sx = 0; FX.sy = 0; FX.hurtFlash = 0; FX.rewindFlash = 0;
+  FX.skippable = false; FX.silent = false;
+  G.waveNote = null; G.banner = null; G.hoverCell = null; G.pressCell = null;
 }
 function enterPlayer(s) {
   G.st = s; G.snap = cloneState(s); G.busy = false; G.sel = null; G.pv = null;
@@ -1427,6 +1469,7 @@ function pickPart(id) {
 function startWave(n) {
   if (!G.run) newRun();
   n = Math.max(3, Math.min(6, n | 0));
+  TIMERS.length = 0;
   resetPlayUI();
   G.tut = -1; G.screen = 'play'; G.screenT = 0;
   const b = n === 6 ? bossBoard(G.run.seed) : genBoard(G.run.seed, n);
@@ -1436,11 +1479,13 @@ function startWave(n) {
   BGM.setLevel(levelFor(n));
   G.waveNote = null;
   if (b.tiles.some(isMirror) && !G.mirrorShown) { G.mirrorShown = true; G.waveNote = 'ミラー：レーザーと突進の向きを90°曲げる。押し込むと壁と同じく衝突'; }
-  showBanner('WAVE ' + n, n === 6 ? 'BOSS「オーバーロード」を倒せ' : G.waveNote ? 'ミラー初登場：レーザーと突進を90°曲げる' : '全滅させるか 4 ターン耐えればクリア');
-  playEvents(pre, r.events, r.state, () => enterPlayer(r.state));
+  else if (n === 3) G.waveNote = '防衛コア（HP' + G.st.core.max + '）はどの攻撃でも1ダメージ。0 になるとゲームオーバー';
+  showBanner('WAVE ' + n, n === 6 ? 'BOSS「オーバーロード」を倒せ' : G.waveNote && G.waveNote.indexOf('ミラー') === 0 ? 'ミラー初登場：レーザーと突進を90°曲げる' : '全滅させるか 4 ターン耐えればクリア');
+  playEvents(pre, r.events, r.state, () => enterPlayer(r.state), { skippable: true });
   return G.st;
 }
 function startTutorial(i) {
+  TIMERS.length = 0;
   resetPlayUI();
   G.tut = i; G.screen = 'play'; G.screenT = 0;
   if (!settings.tutSeen) { settings.tutSeen = true; saveSettings(); }
@@ -1467,7 +1512,8 @@ function startGame(daily) {
   if (!settings.tutSeen || !settings.skipTut) { G.tutHint = false; startTutorial(0); }
   else newRun({ daily });
 }
-function endTutorial() { settings.tutDone = true; saveSettings(); G.tut = -1; G.tutHint = false; newRun({ daily: G.mode === 'daily' }); }
+// 最後まで（または自分で「本番へ」を選んで）終えたときだけ、次回からチュートリアルを飛ばす
+function endTutorial() { settings.tutDone = true; settings.skipTut = true; saveSettings(); G.tut = -1; G.tutHint = false; newRun({ daily: G.mode === 'daily' }); }
 function gotoTitle() {
   TIMERS.length = 0;
   resetPlayUI();
@@ -1538,7 +1584,7 @@ function afterEnemyPhase() {
   const r = prepPhase(prev);
   G.st = r.state;
   showBanner(null, null, 'TURN ' + r.state.turn + (r.state.maxTurns ? ' / ' + r.state.maxTurns : ''));
-  playEvents(prev, r.events, r.state, () => enterPlayer(r.state));
+  playEvents(prev, r.events, r.state, () => enterPlayer(r.state), { skippable: true });
 }
 function handleResult() {
   const s = G.st;
@@ -1595,7 +1641,7 @@ function showResult(cleared) {
   G.result = { cleared, score, rank, wave: s.wave, maxChain: s.stats.maxChain, ff: s.stats.ff, kills: s.stats.kills,
     parts: s.parts.slice(), newHigh: newHigh && score > 0, daily: s.daily, newDaily, prevHigh };
   resetPlayUI();
-  G.screen = 'result'; G.screenT = 0; G.rankShown = false;
+  G.screen = 'result'; G.screenT = 0; G.rankShown = false; G.tickT = 0;
   BGM.setLevel(0);
 }
 function retryRun() {
@@ -1612,11 +1658,12 @@ const FX = {
   q: [], cur: null, curT: 0, curDur: 0, disp: null, done: null, enemyPhase: false,
   hitstop: 0, shake: 0, sx: 0, sy: 0, hurtFlash: 0, rewindFlash: 0,
   parts: [], pops: [], texts: [], beams: [], flashes: [], rings: [], ghosts: [], slashes: [],
-  tw: {}, fallP: {}, flash: {}, spawnIn: {}, actId: null, acted: new Set(),
+  tw: {}, fallP: {}, flash: {}, spawnIn: {}, actId: null, acted: new Set(), skippable: false, silent: false,
 };
 function playEvents(prev, events, final, done, opts) {
   FX.q = events.slice(); FX.cur = null; FX.curT = 0; FX.done = done;
   FX.enemyPhase = !!(opts && opts.enemyPhase); FX.actId = null; FX.acted = new Set(); FX.tw = {}; FX.fallP = {};
+  FX.skippable = !!(opts && opts.skippable);
   if (!HAS_DOM || VA_DEBUG.fast || !events.length) {
     FX.q = []; FX.disp = null; FX.done = null; G.busy = false;
     if (done) done();
@@ -1646,7 +1693,8 @@ function evDur(e) {
     case 'wait': return 0.12;
     case 'swap': return 0.26;
     case 'pulse': return 0.1;
-    case 'beam': return 0.18;
+    case 'beam': return 0.22;
+    case 'chainPush': return 0.08;
     case 'blocked': return 0.28;
     case 'rotate': return 0.18;
     case 'down': return 0.3;
@@ -1701,7 +1749,7 @@ function evStart(e) {
       const px = (e.x + e.ox) / 2 + 0.5, py = (e.y + e.oy) / 2 + 0.5;
       sparks(px, py, 16 + (e.chain || 0) * 5, '#fff1a8', 1.2);
       ring(px, py, '#ffffff', 0.55);
-      AU.sfx('collide', (e.chain || 0) + 1);
+      AU.sfx('collide', e.n || (e.chain || 0) + 1);   // 1 回の行動の中で衝突・撃破が続くほど音程が上がる
       if (e.pts) pop(px, py - 0.35, '衝突 +' + e.pts, '#f5d77a', 0.22);
       break;
     }
@@ -1716,6 +1764,9 @@ function evStart(e) {
       break;
     }
     case 'negate':
+      // パーツ一覧の「使用済み」を被弾の瞬間に合わせる
+      if (e.part === 'capacitor') s.capUsed = true;
+      if (e.part === 'fuse') s.fuseUsed = true;
       pop(e.x + 0.5, e.y + 0.2, PART_BY_ID[e.part].name + '：無効', '#3be8ff', 0.22);
       ring(e.x + 0.5, e.y + 0.5, '#3be8ff', 0.7);
       AU.sfx('negate');
@@ -1726,7 +1777,7 @@ function evStart(e) {
       else ring(e.x + 0.5, e.y + 0.5, '#888888', 0.5);
       if (e.pts) pop(e.x + 0.5, e.y + 0.05, '+' + e.pts, '#f5d77a', 0.34, true);
       else pop(e.x + 0.5, e.y + 0.05, KILL_LABEL[e.kind], '#f5d77a', 0.24);
-      if (e.kind === 'ff') { bigText('FRIENDLY FIRE!', '#ff4fd8', e.pts ? '同士討ち +' + e.pts : '同士討ち'); AU.sfx('ff'); }
+      if (e.kind === 'ff') { bigText('FRIENDLY FIRE!', '#ff4fd8', e.pts ? '同士討ち +' + e.pts : '同士討ち'); AU.sfx('ff'); FX.hitstop = Math.max(FX.hitstop, 0.06); }
       if (e.chain >= 2) { bigText('CHAIN ×' + e.chain, '#3be8ff', null, true); FX.hitstop = Math.max(FX.hitstop, 0.05); }
       AU.sfx('kill', e.chain);
       addShake(3 + e.chain * 1.5);
@@ -1737,6 +1788,8 @@ function evStart(e) {
       FX.beams.push({ pts: e.pts, t: 0, dur: e.boss ? 0.6 : 0.5, boss: e.boss, end: e.end });
       AU.sfx(e.boss ? 'bossLaser' : 'laser');
       addShake(e.boss ? 6 : 2);
+      // 途中の点はミラーで反射した位置
+      for (let i = 1; i < e.pts.length - 1; i++) mirrorFlash(e.pts[i][0], e.pts[i][1]);
       break;
     case 'rush': AU.sfx('rush'); break;
     case 'explode':
@@ -1767,7 +1820,16 @@ function evStart(e) {
     case 'warn': s.spawns.push({ x: e.x, y: e.y, type: e.type }); ring(e.x + 0.5, e.y + 0.5, '#ff8a2b', 0.7); AU.sfx('warn'); break;
     case 'swap': AU.sfx('swap'); ring(e.ax + 0.5, e.ay + 0.5, '#7dffcf', 0.6); ring(e.bx + 0.5, e.by + 0.5, '#7dffcf', 0.6); break;
     case 'pulse': ring(e.x + 0.5, e.y + 0.5, '#ffd28a', 0.75); sparks(e.x + 0.5, e.y + 0.5, 8, '#ffe2a8'); AU.sfx('pulse'); break;
-    case 'beam': AU.sfx('magnet'); break;
+    case 'beam':
+      // 〈引く〉：自機から対象へ紫の磁力ビームと、引き込むリング
+      FX.beams.push({ pts: [[s.player.x, s.player.y], [e.x, e.y]], t: 0, dur: 0.35, kind: 'magnet' });
+      ring(e.x + 0.5, e.y + 0.5, '#c88cff', 0.8);
+      ring(s.player.x + 0.5, s.player.y + 0.5, '#c88cff', 0.45);
+      AU.sfx('magnet');
+      break;
+    case 'chainPush':
+      if (u) { pop(u.x + 0.5, u.y + 0.1, '玉突き！', '#ffd28a', 0.22, true); ring(u.x + 0.5, u.y + 0.5, '#ffd28a', 0.6); }
+      break;
     case 'blocked':
       pop(e.x + 0.5, e.y + 0.18, '盾で無効', '#9fb7ff', 0.26, true);
       ring(e.x + 0.5, e.y + 0.5, '#9fb7ff', 0.7);
@@ -1782,6 +1844,16 @@ function evStart(e) {
     case 'down': addShake(18); break;
   }
 }
+function rushHit(e) {
+  const a = e.from || e.stop;
+  sparks((a[0] + e.hit[0]) / 2 + 0.5, (a[1] + e.hit[1]) / 2 + 0.5, 18, '#ffd0a0', 1.3); addShake(7);
+}
+// ミラーで反射した点の火花・リング・金属音
+function mirrorFlash(x, y) {
+  sparks(x + 0.5, y + 0.5, 10, '#c8fbff', 1.1);
+  ring(x + 0.5, y + 0.5, '#bff6ff', 0.5);
+  AU.sfx('mirror');
+}
 function lerp(a, b, t) { return a + (b - a) * t; }
 function easeOut(t) { return 1 - (1 - t) * (1 - t); }
 function evUpdate(e, p) {
@@ -1794,6 +1866,9 @@ function evUpdate(e, p) {
       const i = Math.min(path.length - 2, Math.floor(seg));
       const f = seg - i;
       FX.tw[e.id] = { x: lerp(path[i][0], path[i + 1][0], f), y: lerp(path[i][1], path[i + 1][1], f) };
+      // ミラーを通過した瞬間に反射の火花と金属音
+      if (e.mirrors) for (const m of e.mirrors) if (!m.done && seg >= m.i) { m.done = true; mirrorFlash(m.x, m.y); }
+      if (e.hit && e.bump > 0 && !e.bumped && seg >= e.bump - 0.05) { e.bumped = true; rushHit(e); }
       break;
     }
     case 'push': { const q = easeOut(p); FX.tw[e.id] = { x: lerp(e.fx, e.x, q), y: lerp(e.fy, e.y, q) }; break; }
@@ -1819,10 +1894,10 @@ function evEnd(e) {
     case 'push': if (u) { u.x = e.x; u.y = e.y; } delete FX.tw[e.id]; break;
     case 'collide': delete FX.tw[e.id]; break;
     case 'rush': {
-      const b = e.path[e.path.length - 1];
+      const b = e.stop || e.path[e.path.length - 1];
       if (u) { u.x = b[0]; u.y = b[1]; }
       delete FX.tw[e.id];
-      if (e.hit) { sparks((b[0] + e.hit[0]) / 2 + 0.5, (b[1] + e.hit[1]) / 2 + 0.5, 18, '#ffd0a0', 1.3); addShake(7); }
+      if (e.hit && !e.bumped) { e.bumped = true; rushHit(e); }
       break;
     }
     case 'swap': {
@@ -1835,6 +1910,19 @@ function evEnd(e) {
     }
     case 'fall': removeDisp(u); delete FX.fallP[e.id]; break;
   }
+}
+// 残りの演出を音なしで一気に進める（準備フェーズの演出だけ。結果は変わらない）
+function fastForward() {
+  FX.silent = true;
+  try {
+    let guard = 0;
+    while (FX.disp && guard++ < 500) {
+      if (!FX.cur) { if (!FX.q.length) break; FX.cur = FX.q.shift(); FX.curT = 0; FX.curDur = evDur(FX.cur); evStart(FX.cur); }
+      evUpdate(FX.cur, 1); evEnd(FX.cur); FX.cur = null;
+    }
+  } finally { FX.silent = false; }
+  FX.hitstop = 0;
+  if (FX.disp) finishPlay();
 }
 function finishPlay() {
   G.busy = false;
@@ -2038,13 +2126,14 @@ function computeLayout() {
     const x0 = sa.l + 8, w = W - sa.l - sa.r - 16;
     const k = Math.max(0.82, Math.min(1.4, Math.min(w / 344, (H - sa.t - sa.b) / 700)));
     L.k = k;
-    L.hud = { x: x0, y: sa.t + 6, w, h: Math.round(56 * k) };
-    L.guide = { x: x0, y: L.hud.y + L.hud.h + 4, w, h: Math.round(40 * k) };
+    // HUD：1 段目に題名と得点、2 段目に HP。右端に大きめのメニューボタン、その左の 2 段目にパーツボタン
+    L.hud = { x: x0, y: sa.t + 6, w, h: Math.round(72 * k) };
+    L.guide = { x: x0, y: L.hud.y + L.hud.h + 4, w, h: Math.round(36 * k) };
     const actH = Math.round(58 * k), skH = Math.round(66 * k);
     const actY = H - sa.b - 8 - actH;
     const skY = actY - 8 - skH;
     const top = L.guide.y + L.guide.h + 6, bot = skY - 6;
-    const infoH = Math.round(32 * k);
+    const infoH = Math.round(38 * k);
     let s = Math.min(w, bot - top - infoH - 6);
     s = Math.max(180, Math.floor(s / 6) * 6);
     const used = s + 6 + infoH;
@@ -2057,9 +2146,11 @@ function computeLayout() {
     L.rewind = { x: x0, y: actY, w: rw, h: actH };
     L.speed = { x: x0 + rw + gap, y: actY, w: spw, h: actH };
     L.main = { x: x0 + rw + spw + gap * 2, y: actY, w: w - rw - spw - gap * 2, h: actH };
-    const hb = Math.round(30 * k);
-    L.menuBtn = { x: x0 + w - hb - 4, y: L.hud.y + L.hud.h - hb - 4, w: hb, h: hb };
-    L.partsBtn = { x: L.menuBtn.x - 6 - Math.round(78 * k), y: L.menuBtn.y, w: Math.round(78 * k), h: hb };
+    const mb = Math.min(L.hud.h - 10, Math.max(42, Math.round(46 * k)));
+    L.menuBtn = { x: x0 + w - mb - 5, y: L.hud.y + (L.hud.h - mb) / 2, w: mb, h: mb };
+    const pbh = Math.max(36, Math.round(34 * k)), pbw = Math.max(84, Math.round(84 * k));
+    L.partsBtn = { x: L.menuBtn.x - 6 - pbw, y: L.hud.y + L.hud.h - pbh - 5, w: pbw, h: pbh };
+    L.scoreRight = L.menuBtn.x - 8;
   } else {
     const m = 16;
     const availW = W - sa.l - sa.r - m * 2, availH = H - sa.t - sa.b - m * 2;
@@ -2456,6 +2547,8 @@ function hitMark(ctx, c, cs, strong, t) {
 function drawIntent(ctx, s, e, cs, alpha, strong, t) {
   const sh = intentShape(s, e);
   ctx.save();
+  // 予告は盤面の外へはみ出さない（盤外を向いた盾機・壁際の射線など）
+  ctx.beginPath(); ctx.rect(0, 0, N * cs, N * cs); ctx.clip();
   ctx.globalAlpha = alpha * (0.82 + 0.18 * Math.sin(t * 6 + e.id));
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   if (sh.cells.length) {
@@ -2478,7 +2571,7 @@ function drawIntent(ctx, s, e, cs, alpha, strong, t) {
     if (pts.length < 2) continue;
     const isBeam = ln.kind === 'laser' || ln.kind === 'beam';
     if (isBeam && (ln.end === 'edge' || ln.end === 'wall')) endBoundary(pts, cs);
-    if (ln.kind === 'rush' && (ln.end === 'unit' || ln.end === 'core')) endBoundary(pts, cs);
+    if (ln.kind === 'rush' && ln.end !== 'pit') endBoundary(pts, cs);
     if (ln.kind === 'melee') { const a = pts[0], b = pts[1]; pts[1] = [a[0] + (b[0] - a[0]) * 0.78, a[1] + (b[1] - a[1]) * 0.78]; }
     let w = (ln.kind === 'beam' ? 0.13 : isBeam ? 0.07 : 0.085) * cs * (strong ? 1.45 : 1);
     ctx.strokeStyle = 'rgba(255,40,80,0.28)'; ctx.lineWidth = w * 2.8; strokePoly(ctx, pts);
@@ -2538,27 +2631,34 @@ function makePreview(action) {
     else if (e.t === 'damage') { add(e.x, e.y); dmgBy[e.id] = (dmgBy[e.id] || 0) + e.amount; }
     else if (e.t === 'kill') { add(e.x, e.y); kills.push(e); }
     else if (e.t === 'swap') { add(e.ax, e.ay); add(e.bx, e.by); traj.push([e.ax, e.ay, e.bx, e.by]); traj.push([e.bx, e.by, e.ax, e.ay]); }
-    else if (e.t === 'blocked') { add(e.x, e.y); blocked = true; }
+    else if (e.t === 'blocked') { add(e.x, e.y); blocked = [e.x, e.y]; }
   }
   const predKills = new Set();
   let predPD = 0, predCD = 0;
+  const rotated = [];
+  for (const e of res.events) if (e.t === 'rotate') { const u = enemyById(res.state, e.id); if (u) { rotated.push([u.x, u.y]); add(u.x, u.y); } }
   if (pred) {
     for (const e of pred.events) if (e.t === 'kill') { predKills.add(e.id); const u = enemyById(res.state, e.id); if (u) add(u.x, u.y); }
     predPD = res.state.player.hp - pred.state.player.hp;
     predCD = res.state.core.hp - pred.state.core.hp;
-    if (predPD > 0) add(res.state.player.x, res.state.player.y);
-    if (predCD > 0) add(res.state.core.x, res.state.core.y);
   }
+  // スキル自体で受ける被弾（敵をコアにぶつけた等）も合わせる
+  const totalPD = (s.player.hp - res.state.player.hp) + predPD;
+  const totalCD = (s.core.hp - res.state.core.hp) + predCD;
+  const gameover = res.state.result === 'gameover' || !!(pred && pred.state.result === 'gameover');
+  if (totalPD > 0) add(res.state.player.x, res.state.player.y);
+  if (totalCD > 0 && s.core.x >= 0) add(res.state.core.x, res.state.core.y);
   // 予告（射線の形）が変わった敵
   const changed = new Set();
   for (const e1 of res.state.enemies) {
     const e0 = enemyById(s, e1.id);
     if (!e0 || JSON.stringify(intentShape(s, e0)) !== JSON.stringify(intentShape(res.state, e1))) { changed.add(e1.id); add(e1.x, e1.y); }
   }
-  return { action, res, pred, cells, dmgBy, kills, traj, hits, blocked, predKills, predPD, predCD, changed, pts: res.pts, chain: res.chain };
+  return { action, res, pred, cells, dmgBy, kills, traj, hits, blocked, predKills, predPD, predCD, totalPD, totalCD, gameover, rotated, changed, pts: res.pts, chain: res.chain };
 }
 function pvSummary(pv) {
   const out = [];
+  if (pv.gameover) out.push('⚠ ゲームオーバーになる');
   if (pv.blocked) out.push('盾で無効');
   let ed = 0;
   for (const id in pv.dmgBy) if (id !== '0' && id !== 'core') ed += pv.dmgBy[id];
@@ -2566,9 +2666,9 @@ function pvSummary(pv) {
   if (pv.kills.length) out.push('撃破' + (pv.kills.length > 1 ? '×' + pv.kills.length : ''));
   if (pv.pts) out.push('+' + pv.pts);
   if (pv.predKills.size) out.push('敵フェーズで撃破' + pv.predKills.size);
-  if (pv.predPD > 0) out.push('自機-' + pv.predPD);
-  if (pv.predCD > 0) out.push('コア-' + pv.predCD);
-  if (!pv.predPD && !pv.predCD) out.push('被弾なし');
+  if (pv.totalPD > 0) out.push('自機-' + pv.totalPD);
+  if (pv.totalCD > 0) out.push('コア-' + pv.totalCD);
+  if (!pv.totalPD && !pv.totalCD) out.push('被弾なし');
   return out.join('  ');
 }
 function labelTag(ctx, x, y, text, bg, fg, size) {
@@ -2608,13 +2708,19 @@ function drawPreviewTop(ctx, pv, cs, t) {
     drawSkull(ctx, x, y - cs * 0.04, cs * 0.42, '#ffffff');
     labelTag(ctx, x, y + cs * 0.3, '撃破', '#ff3355', '#ffffff', cs * 0.15);
   }
-  // ダメージ
+  // ダメージ（自機・コアは下の「被弾」にまとめて出す）
   for (const id in pv.dmgBy) {
-    let u = id === '0' ? s1.player : id === 'core' ? s1.core : enemyById(s1, +id);
+    if (id === '0' || id === 'core') continue;
+    let u = enemyById(s1, +id);
+    // 生き残った爆弾機はマスの上端にカウントがあるので、タグを中央寄りにずらす
+    const ty = u && u.type === 'bomb' ? 0.4 : 0.12;
     if (!u) { const k = pv.kills.find((q) => String(q.id) === id); if (k) u = k; }
     if (!u) continue;
-    labelTag(ctx, (u.x + 0.5) * cs, u.y * cs + cs * 0.12, '-' + pv.dmgBy[id], id === '0' || id === 'core' ? '#ff3355' : '#ffffff', id === '0' || id === 'core' ? '#ffffff' : '#c0102c', cs * 0.2);
+    labelTag(ctx, (u.x + 0.5) * cs, u.y * cs + cs * ty, '-' + pv.dmgBy[id], '#ffffff', '#c0102c', cs * 0.2);
   }
+  // ジャイロで向きが変わった敵・盾で無効になった敵
+  for (const c of pv.rotated) labelTag(ctx, (c[0] + 0.5) * cs, (c[1] + 0.62) * cs, '↻90°', '#b6ff6a', '#13300a', cs * 0.16);
+  if (pv.blocked) labelTag(ctx, (pv.blocked[0] + 0.5) * cs, (pv.blocked[1] + 0.62) * cs, '盾で無効', '#7f9cff', '#ffffff', cs * 0.15);
   // 敵フェーズで倒れる予定
   for (const id of pv.predKills) {
     const u = enemyById(s1, id);
@@ -2630,11 +2736,12 @@ function drawPreviewTop(ctx, pv, cs, t) {
     circle(ctx, x, y, cs * (0.42 + 0.03 * Math.sin(t * 9))); ctx.stroke();
     labelTag(ctx, x, (u.y + 1) * cs - cs * 0.14, '被弾 -' + d, '#ff3355', '#ffffff', cs * 0.15);
   };
-  if (pv.predPD > 0) warn(s1.player, pv.predPD);
-  if (pv.predCD > 0) warn(s1.core, pv.predCD);
-  // 得点見込み
+  if (pv.totalPD > 0) warn(s1.player, pv.totalPD);
+  if (pv.totalCD > 0 && s1.core.x >= 0) warn(s1.core, pv.totalCD);
+  if (pv.gameover) labelTag(ctx, 3 * cs, cs * 0.5, '⚠ この手はゲームオーバー', '#ff3355', '#ffffff', cs * 0.24);
+  // 得点見込み（最上段ならマスの下へ逃がす）
   if (pv.pts) {
-    const x = (pv.action.x + 0.5) * cs, y = Math.max(cs * 0.3, (pv.action.y) * cs - cs * 0.1);
+    const x = (pv.action.x + 0.5) * cs, y = pv.action.y === 0 ? (pv.action.y + 1.15) * cs : pv.action.y * cs - cs * 0.1;
     ctx.font = F(cs * 0.3, 900); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,0.8)'; ctx.strokeText('+' + pv.pts, x, y);
     ctx.fillStyle = COL.gold2; ctx.fillText('+' + pv.pts, x, y);
@@ -2677,10 +2784,18 @@ function drawEffects(ctx, cs, t) {
     const pts = b.pts.map((c) => [(c[0] + 0.5) * cs, (c[1] + 0.5) * cs]);
     if (pts.length < 2) continue;
     if (b.end === 'edge' || b.end === 'wall') endBoundary(pts, cs);
-    const w = (b.boss ? 0.34 : 0.22) * cs * (0.5 + 0.5 * a);
     ctx.save();
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     ctx.globalCompositeOperation = 'lighter';
+    if (b.kind === 'magnet') {
+      // 磁力ビーム：紫の破線が自機へ流れる
+      ctx.strokeStyle = 'rgba(170,90,255,' + (0.5 * a) + ')'; ctx.lineWidth = cs * 0.2 * a; strokePoly(ctx, pts);
+      ctx.setLineDash([cs * 0.12, cs * 0.1]); ctx.lineDashOffset = b.t * cs * 3;
+      ctx.strokeStyle = 'rgba(230,200,255,' + a + ')'; ctx.lineWidth = Math.max(1.5, cs * 0.06); strokePoly(ctx, pts);
+      ctx.restore();
+      continue;
+    }
+    const w = (b.boss ? 0.34 : 0.22) * cs * (0.5 + 0.5 * a);
     ctx.strokeStyle = 'rgba(255,40,90,' + (0.45 * a) + ')'; ctx.lineWidth = w * 2.2; strokePoly(ctx, pts);
     ctx.strokeStyle = 'rgba(255,90,200,' + (0.9 * a) + ')'; ctx.lineWidth = w; strokePoly(ctx, pts);
     ctx.strokeStyle = 'rgba(255,255,255,' + a + ')'; ctx.lineWidth = w * 0.35; strokePoly(ctx, pts);
@@ -2756,14 +2871,18 @@ function tutPointer() {
     return { cell: [a.x, a.y] };
   }
   if (s.skillUsed) return { r: L.main };
+  // 先に別のマスへ動いて正解のスキルが撃てないときは、元の位置へ戻るよう誘導する
+  if (!skillTargets(s, a.skill).some((c) => c.x === a.x && c.y === a.y)) return { cell: [s.startX, s.startY], back: true };
   if (G.pv && G.pv.action.skill === a.skill && G.pv.action.x === a.x && G.pv.action.y === a.y) return { r: L.main, cell: [a.x, a.y] };
   if (G.sel === a.skill) return { cell: [a.x, a.y] };
   return { r: L.skills[SKILLS.findIndex((k) => k.id === a.skill)] };
 }
-function drawPointerAt(ctx, x, y, size, t) {
+function drawPointerAt(ctx, x, y, size, t, right) {
   const b = Math.sin(t * 6) * size * 0.25;
   ctx.save();
-  ctx.translate(x, y - size * 0.9 + b);
+  // right：左から右を指す（ボタンの内側の左端に置き、上のボタンの文字に重ねない）
+  if (right) { ctx.translate(x - size * 0.9 + b, y); ctx.rotate(-Math.PI / 2); }
+  else ctx.translate(x, y - size * 0.9 + b);
   ctx.fillStyle = COL.gold2; ctx.strokeStyle = '#2a1e00'; ctx.lineWidth = 2;
   ctx.beginPath(); ctx.moveTo(0, size * 0.5); ctx.lineTo(size * 0.42, -size * 0.05); ctx.lineTo(size * 0.16, -size * 0.05); ctx.lineTo(size * 0.16, -size * 0.5);
   ctx.lineTo(-size * 0.16, -size * 0.5); ctx.lineTo(-size * 0.16, -size * 0.05); ctx.lineTo(-size * 0.42, -size * 0.05); ctx.closePath();
@@ -3060,12 +3179,14 @@ function drawHUD(ctx, L, s) {
   const [ttl, sub] = hudTitle(s);
   ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
   if (L.portrait) {
-    const y1 = r.y + 16 * k, y2 = r.y + r.h - 18 * k;
+    // 1 段目（得点）は 2 段目のパーツボタンより上に収める
+    const y1 = r.y + Math.min(15 * k, (L.partsBtn.y - r.y) / 2), y2 = r.y + r.h - 20 * k;
     ctx.font = F(15 * k, 900); ctx.fillStyle = COL.gold2; ctx.fillText(ttl, r.x + 10, y1);
     const tw = ctx.measureText(ttl).width;
     ctx.font = F(12 * k, 700); ctx.fillStyle = COL.dim; ctx.fillText(sub, r.x + 18 + tw, y1);
-    ctx.textAlign = 'right'; ctx.font = F(17 * k, 900); ctx.fillStyle = '#ffffff';
-    ctx.fillText(G.tut >= 0 ? '練習中' : fmt(s.score), r.x + r.w - 10, y1);
+    ctx.textAlign = 'right'; ctx.fillStyle = '#ffffff';
+    fitFont(ctx, G.tut >= 0 ? '練習中' : fmt(s.score), Math.max(40, L.scoreRight - (r.x + 26 + tw + ctx.measureText(sub).width)), 17 * k, 900, 10);
+    ctx.fillText(G.tut >= 0 ? '練習中' : fmt(s.score), L.scoreRight, y1);
     ctx.textAlign = 'left'; ctx.font = F(11 * k, 800); ctx.fillStyle = COL.cyan;
     ctx.fillText('自機', r.x + 10, y2);
     let x = hpPips(ctx, r.x + 10 + 26 * k, y2, s.player.hp, s.player.max, 8.5 * k, COL.cyan);
@@ -3073,7 +3194,7 @@ function drawHUD(ctx, L, s) {
       ctx.font = F(11 * k, 800); ctx.fillStyle = COL.mint; ctx.fillText('コア', x + 8 * k, y2);
       corePips(ctx, x + 8 * k + 26 * k, y2, s.core.hp, s.core.max, 10 * k);
     }
-    if (G.tut >= 0) button(ctx, 'tutskip', L.partsBtn, 'スキップ', { size: 12 * k }, () => tutNext());
+    if (G.tut >= 0) button(ctx, 'tutskip', L.partsBtn, 'スキップ', { size: 12 * k, enabled: !G.busy }, () => tutNext());
     else button(ctx, 'partsov', L.partsBtn, 'パーツ(' + s.parts.length + ')', { size: 12 * k }, () => { G.overlay = 'parts'; });
     button(ctx, 'menu', L.menuBtn, '≡', { size: 18 * k }, () => { G.overlay = 'menu'; });
   } else {
@@ -3090,7 +3211,7 @@ function drawHUD(ctx, L, s) {
       corePips(ctx, x + 16 * k + 34 * k, y3, s.core.hp, s.core.max, 13 * k);
     }
     button(ctx, 'menu', L.menuBtn, '≡', { size: 18 * k }, () => { G.overlay = 'menu'; });
-    if (G.tut >= 0) button(ctx, 'tutskip', { x: L.menuBtn.x - 96 * k, y: L.menuBtn.y, w: 88 * k, h: L.menuBtn.h }, 'スキップ', { size: 13 * k }, () => tutNext());
+    if (G.tut >= 0) button(ctx, 'tutskip', { x: L.menuBtn.x - 96 * k, y: L.menuBtn.y, w: 88 * k, h: L.menuBtn.h }, 'スキップ', { size: 13 * k, enabled: !G.busy }, () => tutNext());
   }
 }
 function guideText() {
@@ -3118,7 +3239,7 @@ function infoFor(s, x, y) {
   const e = enemyAt(s, x, y);
   if (e) return ETYPES[e.type].name + '（HP' + e.hp + '/' + e.max + '）→ ' + intentDesc(s, e) + '。' + ETYPES[e.type].desc.replace(/^HP\d+・/, '');
   if (s.player.x === x && s.player.y === y) return 'VA-01（HP' + s.player.hp + '/' + s.player.max + '）移動' + moveSteps(s) + 'マス＋スキル1回';
-  if (isCore(s, x, y)) return '防衛コア（HP' + s.core.hp + '/' + s.core.max + '）壊されるとゲームオーバー。ぶつけると衝突扱い';
+  if (isCore(s, x, y)) return '防衛コア（HP' + s.core.hp + '/' + s.core.max + '）装甲が厚く、どの攻撃でも1ダメージ。壊されるとゲームオーバー';
   const sp = spawnAt(s, x, y);
   if (sp) return '増援予告：敵フェーズ後に' + ETYPES[sp.type].name + 'が出る。ユニットでふさぐと+100（ふさいだ側に1ダメージ）';
   const tl = s.tiles[y * N + x];
@@ -3130,7 +3251,13 @@ function infoFor(s, x, y) {
 function infoText() {
   const s = G.st;
   if (!s) return '';
-  if (G.pv) return 'プレビュー：' + pvSummary(G.pv);
+  // 長押し中の説明はプレビューより優先。PC のホバーは、プレビュー対象以外の敵に乗せたときだけ説明を出す
+  if (G.pressInfo && G.info) return G.info;
+  if (G.pv) {
+    const fe = G.focusId != null ? enemyById(s, G.focusId) : null;
+    if (G.info && fe && !(fe.x === G.pv.action.x && fe.y === G.pv.action.y)) return G.info;
+    return 'プレビュー：' + pvSummary(G.pv);
+  }
   if (G.info) return G.info;
   if (G.focusId != null) { const e = enemyById(s, G.focusId); if (e) return infoFor(s, e.x, e.y); }
   if (G.waveNote) return G.waveNote;
@@ -3180,7 +3307,9 @@ function drawControls(ctx, L, s) {
   if (tp && tp.r) {
     ctx.save(); ctx.strokeStyle = COL.gold2; ctx.lineWidth = 3;
     rrPath(ctx, tp.r.x - 3, tp.r.y - 3, tp.r.w + 6, tp.r.h + 6, 12); ctx.stroke(); ctx.restore();
-    drawPointerAt(ctx, tp.r.x + tp.r.w / 2, tp.r.y, 22 * k, UI.t);
+    // 主ボタン（ターン終了・実行）の真上にはスキルボタンの「残り n 回」があるので、内側の左端から右向きに指す
+    if (tp.r === L.main) drawPointerAt(ctx, tp.r.x + 22 * k * 1.5, tp.r.y + tp.r.h / 2, 22 * k, UI.t, true);
+    else drawPointerAt(ctx, tp.r.x + tp.r.w / 2, tp.r.y, 22 * k, UI.t);
   }
 }
 function partStatus(s, id) {
@@ -3221,15 +3350,35 @@ function drawPlay(ctx) {
   drawHUD(ctx, L, s);
   drawGuide(ctx, L);
   drawInfo(ctx, L);
-  drawControls(ctx, L, G.st);
-  if (!L.portrait) drawPartsList(ctx, L.partsList, G.st);
+  drawControls(ctx, L, s);
+  if (!L.portrait) drawPartsList(ctx, L.partsList, s);   // 演出中は演出に合わせた状態を出す（先の結果を見せない）
+  drawPressBubble(ctx, L);
   drawBigTexts(ctx, L.board);
   drawBanner(ctx, L.board);
+}
+// スマホ：長押しした敵などの説明を、そのマスの上（最上段なら下）に吹き出しで出す
+function drawPressBubble(ctx, L) {
+  if (!L.portrait || !G.pressInfo || !G.info || !G.pressCell || G.overlay) return;
+  const B = L.board, k = L.k, c = G.pressCell;
+  const w = Math.min(UI.W - 16, 320 * k), fs = 13 * k, lh = fs * 1.3, pad = 10;
+  ctx.font = F(fs, 700);
+  const lines = wrapText(ctx, G.info, w - pad * 2).slice(0, 4);
+  const h = lines.length * lh + pad * 2;
+  const cx = B.x + (c[0] + 0.5) * B.cs;
+  let y = B.y + c[1] * B.cs - h - 6;
+  if (y < B.y - 4) y = B.y + (c[1] + 1) * B.cs + 6;
+  const x = Math.max(8, Math.min(UI.W - 8 - w, cx - w / 2));
+  ctx.save();
+  rrPath(ctx, x, y, w, h, 10); ctx.fillStyle = 'rgba(6,20,19,0.96)'; ctx.fill();
+  ctx.strokeStyle = COL.cyan; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = COL.text; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  lines.forEach((ln, i) => ctx.fillText(ln, x + pad, y + pad + lh * (i + 0.5)));
+  ctx.restore();
 }
 
 /* ----- オーバーレイ（チュートリアル結果・パーツ一覧・メニュー・遊び方） ----- */
 const TUT_LESSON = [
-  '予告を見れば攻撃はよけられる。射線から外れよう',
+  '予告を見れば攻撃はよけられる。光る六角形の防衛コアは、どの攻撃でも1ダメージ（HP' + CORE_HP + '）なので守ろう',
   '壁・敵・コアにぶつけると、ぶつかった両方に1ダメージ',
   '敵の攻撃で敵を倒すと「同士討ち」+300',
   '穴に落とした敵は即撃破。引く線は穴の上を通る',
@@ -3237,6 +3386,8 @@ const TUT_LESSON = [
 ];
 const HELP_LINES = [
   '■ 目的：防衛コアと VA-01 を守りながら敵を倒す（W3〜W6）',
+  '■ 防衛コア：装甲が厚く、どの攻撃でも受けるのは1ダメージ。HP' + CORE_HP + '、W3・W5 クリアで1回復',
+  '■ 敵はふだん VA-01 を狙い、コアの方が近い敵だけがコアを狙う（突進機・レーザー機は2マス以上近いとき）',
   '■ 敵の次の行動は赤い矢印・線で予告される。番号は行動順',
   '■ 自分の番：移動（2マス・やり直し可）→ スキル1回 → ターン終了',
   '■ 押す：隣の敵に1ダメージ＋1マス押す',
@@ -3283,7 +3434,7 @@ function drawOverlay(ctx, L) {
     return;
   }
   if (G.overlay === 'parts') {
-    const s = G.st;
+    const s = FX.disp || G.st;
     const rows = Math.max(1, s.parts.length);
     const r = overlayPanel(ctx, w, (96 + rows * 46) * k);
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
@@ -3327,15 +3478,21 @@ function drawOverlay(ctx, L) {
     return;
   }
   if (G.overlay === 'help') {
-    const lh = 21 * k;
-    ctx.font = F(13 * k, 600);
-    const lines = [];
-    for (const ln of HELP_LINES) wrapText(ctx, ln, w - 36).forEach((q) => lines.push(q));
-    const r = overlayPanel(ctx, w, 70 * k + lines.length * lh + 20);
+    // 画面に収まるまで文字と行間を縮める
+    const maxH = UI.H - UI.sa.t - UI.sa.b - 24;
+    let fs = 13 * k, lh = 21 * k, lines = [];
+    for (let guard = 0; guard < 20; guard++) {
+      ctx.font = F(fs, 600);
+      lines = [];
+      for (const ln of HELP_LINES) wrapText(ctx, ln, w - 36).forEach((q) => lines.push(q));
+      if (70 * k + lines.length * lh + 20 <= maxH || fs <= 9) break;
+      fs -= 0.5; lh = fs * 1.5;
+    }
+    const r = overlayPanel(ctx, w, Math.min(maxH, 70 * k + lines.length * lh + 20));
     ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     ctx.font = F(18 * k, 900); ctx.fillStyle = COL.gold2; ctx.fillText('遊び方', r.x + 18, r.y + 26 * k);
-    ctx.font = F(13 * k, 600); ctx.fillStyle = COL.text;
-    lines.forEach((ln, i) => ctx.fillText(ln, r.x + 18, r.y + 56 * k + i * lh));
+    ctx.font = F(fs, 600); ctx.fillStyle = COL.text;
+    lines.forEach((ln, i) => ctx.fillText(ln, r.x + 18, r.y + 52 * k + lh / 2 + i * lh));
     ctx.textAlign = 'center'; ctx.font = F(12 * k, 600); ctx.fillStyle = 'rgba(180,210,200,0.6)';
     ctx.fillText('タップで閉じる', r.x + r.w / 2, r.y + r.h - 14);
   }
@@ -3469,10 +3626,10 @@ function drawTitle(ctx) {
   by += bh + gap;
   button(ctx, 'records', { x: bx, y: by, w: bw, h: bh }, '記録', { size: 18 * k, key: 'R' }, () => { G.screen = 'records'; G.screenT = 0; });
   by += bh + gap;
-  const n = settings.tutSeen ? 3 : 2, tg = 8, tw = (bw - tg * (n - 1)) / n, th = 40 * k;
+  const n = settings.tutSeen ? 3 : 2, tg = 8, tw = (bw - tg * (n - 1)) / n, th = Math.max(42, 40 * k);
   button(ctx, 't_sfx', { x: bx, y: by, w: tw, h: th }, '効果音 ' + (settings.sfx ? 'ON' : 'OFF'), { active: settings.sfx, size: 13 * k }, () => { settings.sfx = !settings.sfx; saveSettings(); });
   button(ctx, 't_bgm', { x: bx + tw + tg, y: by, w: tw, h: th }, 'BGM ' + (settings.bgm ? 'ON' : 'OFF'), { active: settings.bgm, size: 13 * k }, () => { settings.bgm = !settings.bgm; saveSettings(); if (settings.bgm) BGM.ensure(); else BGM.stop(); });
-  if (settings.tutSeen) button(ctx, 't_tut', { x: bx + (tw + tg) * 2, y: by, w: tw, h: th }, settings.skipTut ? 'チュートリアル：飛ばす' : 'チュートリアル：受ける', { active: !settings.skipTut, size: 12 * k }, () => { settings.skipTut = !settings.skipTut; saveSettings(); });
+  if (settings.tutSeen) button(ctx, 't_tut', { x: bx + (tw + tg) * 2, y: by, w: tw, h: th }, '練習', { sub: settings.skipTut ? '飛ばす' : '受ける', active: !settings.skipTut, size: 13 * k }, () => { settings.skipTut = !settings.skipTut; saveSettings(); });
   ctx.textAlign = 'center'; ctx.textBaseline = 'bottom'; ctx.font = F(11 * k, 600); ctx.fillStyle = 'rgba(150,190,180,0.5)';
   ctx.fillText('タッチ・マウス・キーボード対応　／　記録はこの端末に保存', W / 2, H - sa.b - 8);
 }
@@ -3506,13 +3663,15 @@ function drawRecords(ctx) {
   ctx.textAlign = 'left'; ctx.font = F(15 * k, 800); ctx.fillStyle = COL.gold2; ctx.fillText('今日のアリーナ（日付ごとの最高点）', r.x + 24, y);
   y += 30 * k;
   if (!days.length) { ctx.font = F(13 * k, 600); ctx.fillStyle = COL.dim; ctx.fillText('まだ記録がない', r.x + 24, y); y += 26 * k; }
+  const bh = 50 * k;
+  const btnTop = r.y + r.h - bh - 18;
   for (const d of days) {
+    if (y + 13 * k > btnTop - 4) break;    // 「タイトルへ」ボタンに重なる分は出さない
     ctx.textAlign = 'left'; ctx.font = F(14 * k, 700); ctx.fillStyle = d === todayStr() ? COL.cyan : COL.text; ctx.fillText(fmtDate(d) + (d === todayStr() ? '（今日）' : ''), r.x + 36, y);
     ctx.textAlign = 'right'; ctx.font = F(15 * k, 900); ctx.fillStyle = '#ffffff'; ctx.fillText(fmt(records.daily[d]) + '  ' + rankOf(records.daily[d]), r.x + w - 24, y);
     y += 26 * k;
   }
-  const bh = 50 * k;
-  button(ctx, 'back', { x: r.x + 24, y: r.y + r.h - bh - 18, w: w - 48, h: bh }, 'タイトルへ', { primary: true, size: 17 * k, key: 'Esc' }, gotoTitle);
+  button(ctx, 'back', { x: r.x + 24, y: btnTop, w: w - 48, h: bh }, 'タイトルへ', { primary: true, size: 17 * k, key: 'Esc' }, gotoTitle);
 }
 function drawEnemyIcon(ctx, type, x, y, size, t) { drawBot(ctx, { type, face: 2, axis: 'h' }, x, y, size, t, {}); }
 function drawPartsScreen(ctx) {
@@ -3551,7 +3710,7 @@ function drawPartsScreen(ctx) {
   const availH = H - sa.b - 12 - y - previewH - ownedH - 16;
   let cards;
   if (portrait) {
-    const ch = Math.max(64, Math.min(112 * k, (availH - 10 * (n - 1)) / n));
+    const ch = Math.max(56, Math.min(112 * k, (availH - 10 * k * (n - 1)) / n));
     cards = G.offer.map((p, i) => ({ x: x0, y: y + i * (ch + 10 * k), w: cw, h: ch }));
     y += n * (ch + 10 * k);
   } else {
@@ -3559,11 +3718,14 @@ function drawPartsScreen(ctx) {
     cards = G.offer.map((p, i) => ({ x: x0 + i * (w + gap), y, w, h: ch }));
     y += ch + 14;
   }
+  // マウスで乗せたカードを選択中にする（強調は常に 1 枚だけ）
+  const hm = /^card(\d)$/.exec(UI.hoverBtn || '');
+  if (hm && +hm[1] < n) G.partsSel = +hm[1];
   G.offer.forEach((p, i) => {
     const r = cards[i];
     const off = (1 - Math.min(1, Math.max(0, (G.screenT - i * 0.08) / 0.3))) * 30;
     const rr = { x: r.x, y: r.y + off, w: r.w, h: r.h };
-    const hot = UI.hoverBtn === 'card' + i || G.partsSel === i;
+    const hot = G.partsSel === i;
     rrPath(ctx, rr.x, rr.y, rr.w, rr.h, 12);
     ctx.fillStyle = hot ? 'rgba(14,44,40,0.98)' : 'rgba(8,26,24,0.96)'; ctx.fill();
     ctx.strokeStyle = hot ? CAT_COL[p.cat] : COL.edge2; ctx.lineWidth = hot ? 2.6 : 1.5; ctx.stroke();
@@ -3590,24 +3752,30 @@ function drawPartsScreen(ctx) {
   });
   // 次のウェーブの予告
   const pv = G.offerPreview;
-  const pr = { x: x0, y: Math.min(y, H - sa.b - 12 - previewH - ownedH), w: cw, h: previewH - 8 };
+  // カードの下端より上に重ねない（背の低い画面では下にはみ出してもカードを優先）
+  const pr = { x: x0, y: y, w: cw, h: previewH - 8 };
   panelBox(ctx, pr, pv.boss ? '#ff2e4d' : COL.edge2);
   ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
   ctx.font = F(12 * k, 800); ctx.fillStyle = COL.dim; ctx.fillText('NEXT', pr.x + 14, pr.y + 18 * k);
   ctx.font = F(17 * k, 900); ctx.fillStyle = pv.boss ? '#ff6b80' : COL.gold2;
-  ctx.fillText('WAVE ' + G.nextWave + (pv.boss ? '  BOSS オーバーロード' : ''), pr.x + 56 * k, pr.y + 18 * k);
+  const wtitle = 'WAVE ' + G.nextWave + (pv.boss ? '  BOSS' : '');
+  ctx.fillText(wtitle, pr.x + 56 * k, pr.y + 18 * k);
+  const wtEnd = pr.x + 56 * k + ctx.measureText(wtitle).width + 10;
+  // 1 段目の右端：増援・ミラー。2 段目は敵アイコンだけにする
+  const extra = (pv.boss ? '増援 2体×3回' : '増援 ' + pv.reinforce + '体') + (pv.mirrors ? '・ミラーあり' : '');
+  ctx.textAlign = 'right'; ctx.fillStyle = COL.dim;
+  fitFont(ctx, extra, pr.x + pr.w - 14 - wtEnd, 12 * k, 700, 8);
+  ctx.fillText(extra, pr.x + pr.w - 14, pr.y + 18 * k);
+  ctx.textAlign = 'left';
+  const types = ['boss', 'rusher', 'laser', 'bomb', 'shield'].filter((q) => pv.counts[q]);
+  const iy = pr.y + pr.h * 0.66;
+  const isz = Math.max(14, Math.min(36 * k, pr.h * 0.5, (pr.w - 36) / Math.max(1, types.length) - 34 * k));
   let ix = pr.x + 18;
-  const iy = pr.y + pr.h * 0.66, isz = Math.min(36 * k, pr.h * 0.5);
-  for (const type of ['boss', 'rusher', 'laser', 'bomb', 'shield']) {
-    const c = pv.counts[type];
-    if (!c) continue;
+  for (const type of types) {
     drawEnemyIcon(ctx, type, ix + isz / 2, iy, isz, t);
-    ctx.font = F(14 * k, 900); ctx.fillStyle = '#ffffff'; ctx.fillText('×' + c, ix + isz + 2, iy);
+    ctx.font = F(14 * k, 900); ctx.fillStyle = '#ffffff'; ctx.fillText('×' + pv.counts[type], ix + isz + 2, iy);
     ix += isz + 34 * k;
   }
-  ctx.font = F(12 * k, 700); ctx.fillStyle = COL.dim;
-  const extra = (pv.boss ? '増援 2体×3回' : '増援 ' + pv.reinforce + '体') + (pv.mirrors ? '・ミラーあり' : '');
-  ctx.textAlign = 'right'; ctx.fillText(extra, pr.x + pr.w - 14, iy);
   // 取得済み
   if (run.parts.length) {
     const oy = pr.y + pr.h + 8 + ownedH / 2;
@@ -3636,6 +3804,8 @@ function drawResult(ctx) {
   ctx.fillText((R.daily ? '今日のアリーナ ' + fmtDate(R.daily) + '　' : '') + (R.cleared ? '全 6 ウェーブ突破' : 'WAVE ' + R.wave + ' で停止'), W / 2, y);
   y += 40 * k;
   const shown = Math.round(R.score * Math.min(1, t / 1.1));
+  // 得点が増えている間は 60ms ごとにカチカチ鳴らす
+  if (t < 1.1 && R.score > 0 && t - (G.tickT || 0) >= 0.06) { G.tickT = t; AU.sfx('tick'); }
   ctx.font = F(14 * k, 700); ctx.fillStyle = COL.dim; ctx.fillText('SCORE', W / 2, y - 22 * k);
   ctx.font = F(44 * k, 900); ctx.fillStyle = '#ffffff'; ctx.fillText(fmt(shown), W / 2, y + 8 * k);
   if (t > 1.1 && !G.rankShown) { G.rankShown = true; AU.sfx('rank'); }
@@ -3666,9 +3836,18 @@ function drawResult(ctx) {
   y += 64 * k;
   ctx.textAlign = 'left'; ctx.font = F(12 * k, 700); ctx.fillStyle = COL.dim; ctx.fillText('パーツ', r.x + 28, y);
   if (!R.parts.length) { ctx.fillStyle = 'rgba(160,190,185,0.6)'; ctx.fillText('なし', r.x + 80 * k, y); }
-  R.parts.forEach((id, i) => drawPartIcon(ctx, id, r.x + 84 * k + i * 34 * k, y, 13 * k));
   const bh = 52 * k, gap = 10;
   const by = r.y + r.h - bh - 18;
+  // 取ったパーツはアイコンと名前を 2 列で並べる（ボタンに重なる分は省く）
+  const pcw = (w - 100 * k) / 2, prh = 22 * k;
+  R.parts.forEach((id, i) => {
+    const px = r.x + 80 * k + (i % 2) * pcw, py = y + Math.floor(i / 2) * prh;
+    if (py + prh / 2 > by - 4) return;
+    drawPartIcon(ctx, id, px + 10 * k, py, 9 * k);
+    ctx.textAlign = 'left'; ctx.fillStyle = COL.text;
+    fitFont(ctx, PART_BY_ID[id].name, pcw - 28 * k, 12 * k, 700, 8);
+    ctx.fillText(PART_BY_ID[id].name, px + 24 * k, py);
+  });
   const bw = (w - 40 - gap) / 2;
   button(ctx, 'again', { x: r.x + 20, y: by, w: bw, h: bh }, 'もう一度', { primary: true, size: 18 * k, sub: R.daily ? '同じ日の盤面' : '新しい盤面', key: 'Enter' }, retryRun);
   button(ctx, 'totitle', { x: r.x + 20 + bw + gap, y: by, w: bw, h: bh }, 'タイトル', { size: 18 * k, key: 'Esc' }, gotoTitle);
@@ -3739,15 +3918,25 @@ function boardTap(cx, cy) {
   G.focusId = e ? e.id : null;
   G.info = infoFor(s, cx, cy);
 }
+// ウェーブ開始の帯や準備フェーズの演出中に押されたら、帯を早めに消して演出を飛ばし、操作を受け付ける
+function hurryIntro() {
+  if (G.screen !== 'play' || G.overlay) return;
+  if (G.banner && G.banner.t < G.banner.dur * 0.8) G.banner.t = G.banner.dur * 0.8;
+  if (G.busy && FX.skippable) fastForward();
+}
 function onDown(e) {
   if (e.cancelable) e.preventDefault();
   AU.resume();
+  // 2 本目の指は無視（最初の指だけ追う）。ただし離した通知が来ずに残った古い押下は捨てる
+  if (UI.press && UI.press.id !== e.pointerId && Date.now() - UI.press.t < 4000) return;
   const p = toLocal(e);
   try { UI.cv.setPointerCapture(e.pointerId); } catch (err) { /* 無視 */ }
+  hurryIntro();
   const b = hitButton(p.x, p.y);
-  UI.press = { id: e.pointerId, x: p.x, y: p.y, btn: b && b.enabled ? b.id : null, cell: G.overlay ? null : boardCell(p.x, p.y), long: false, moved: false };
+  UI.press = { id: e.pointerId, t: Date.now(), x: p.x, y: p.y, btn: b && b.enabled ? b.id : null, cell: G.overlay ? null : boardCell(p.x, p.y), long: false, moved: false };
   clearTimeout(UI.longTimer);
-  if (UI.press.cell) UI.longTimer = setTimeout(onLong, 400);
+  // 長押しの説明はタッチだけ（マウスはホバーで出る）
+  if (UI.press.cell && e.pointerType !== 'mouse') UI.longTimer = setTimeout(onLong, 400);
   if (e.pointerType === 'mouse') { UI.mouse.x = p.x; UI.mouse.y = p.y; UI.mouse.on = true; }
 }
 function onMove(e) {
@@ -3758,9 +3947,10 @@ function onMove(e) {
 }
 function onUp(e) {
   const pr = UI.press;
+  if (!pr || pr.id !== e.pointerId) return;
   clearTimeout(UI.longTimer);
   UI.press = null;
-  if (!pr || pr.id !== e.pointerId) return;
+  AU.resume();                       // モバイルでは pointerup での resume が確実
   if (pr.long || pr.moved) return;   // 長押しが成立した操作はタップにしない
   const p = toLocal(e);
   tap(p.x, p.y);
@@ -3774,7 +3964,8 @@ function onLong() {
   const e = enemyAt(s, pr.cell[0], pr.cell[1]);
   G.focusId = e ? e.id : null;
   G.info = infoFor(s, pr.cell[0], pr.cell[1]);
-  G.pressInfo = true;
+  G.pressInfo = !!G.info;
+  G.pressCell = pr.cell;
   AU.sfx('tick');
 }
 function updateHover(x, y) {
@@ -3784,6 +3975,7 @@ function updateHover(x, y) {
   if (G.screen === 'play' && !G.overlay && G.st) {
     const c = boardCell(x, y), s = G.st;
     if (c) {
+      if (G.pressInfo && G.pressCell && (G.pressCell[0] !== c[0] || G.pressCell[1] !== c[1])) G.pressInfo = false;
       G.hoverCell = c;
       if (!G.pressInfo) { const e = enemyAt(s, c[0], c[1]); G.focusId = e ? e.id : null; G.info = infoFor(s, c[0], c[1]); }
       if (canAct() && ((G.sel && skillTargets(s, G.sel).some((q) => q.x === c[0] && q.y === c[1])) || (!G.sel && moveTargets(s).some((m) => m.x === c[0] && m.y === c[1])))) cur = 'pointer';
@@ -3906,7 +4098,10 @@ function boot() {
   UI.cv.addEventListener('pointerdown', onDown, { passive: false });
   UI.cv.addEventListener('pointermove', onMove);
   UI.cv.addEventListener('pointerup', onUp);
-  UI.cv.addEventListener('pointercancel', () => { clearTimeout(UI.longTimer); UI.press = null; });
+  UI.cv.addEventListener('pointercancel', (e) => {
+    if (!UI.press || UI.press.id !== e.pointerId) return;
+    clearTimeout(UI.longTimer); UI.press = null;
+  });
   UI.cv.addEventListener('pointerleave', (e) => {
     if (e.pointerType !== 'mouse') return;
     UI.mouse.on = false; UI.hoverBtn = null;
