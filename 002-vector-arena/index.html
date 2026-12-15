@@ -594,8 +594,8 @@ function doRush(s, ctx, e) {
   const from = [last[0], last[1]];                        // 衝突（または壁）の 1 つ手前のマス
   if (tr.end.k !== 'pit') {
     anim.push([lerp(last[0], tr.end.x, 0.3), lerp(last[1], tr.end.y, 0.3)]);
-    for (let i = tr.cells.length - 1; i > lastIdx; i--) anim.push(i - 1 >= 0 ? [tr.cells[i - 1].x, tr.cells[i - 1].y] : [e.x, e.y]);
-    if (tr.cells.length - 1 === lastIdx) anim.push([stop[0], stop[1]]);
+    for (let i = tr.cells.length - 1; i > lastIdx; i--) anim.push([tr.cells[i].x, tr.cells[i].y]);  // ミラーを逆順にたどる
+    anim.push([stop[0], stop[1]]);
   }
   const mirrors = [];
   tr.cells.forEach((c, i) => { if (c.m) mirrors.push({ i: i + 1, x: c.x, y: c.y }); });
@@ -1439,7 +1439,7 @@ function resetPlayUI() {
 }
 function enterPlayer(s) {
   G.st = s; G.snap = cloneState(s); G.busy = false; G.sel = null; G.pv = null;
-  G.threat = null; G.threatKey = null;
+  G.threat = null; G.threatKey = null; G.pressInfo = false; G.pressCell = null;
   G.cursor.x = s.player.x; G.cursor.y = s.player.y;
 }
 function newRun(opts) {
@@ -1534,7 +1534,7 @@ function jumpToWave(n) {
 function canAct() { const s = G.st; return !!s && G.screen === 'play' && !G.busy && !G.overlay && s.phase === 'player' && !s.result; }
 function commit(r, then) {
   const prev = G.st;
-  G.st = r.state; G.pv = null; G.threat = null; G.threatKey = null; G.waveNote = null;
+  G.st = r.state; G.pv = null; G.threat = null; G.threatKey = null; G.waveNote = null; G.pressInfo = false; G.pressCell = null;
   playEvents(prev, r.events, r.state, () => { if (then) then(); else if (G.st.result) handleResult(); });
 }
 function doMove(x, y) {
@@ -1555,6 +1555,7 @@ function executeSkill(action) {
 function selectSkill(id) {
   if (!canAct()) return;
   const s = G.st;
+  G.pressInfo = false; G.pressCell = null;
   if (G.sel === id) { G.sel = null; G.pv = null; AU.sfx('cancel'); return; }
   if (s.skillUsed) { AU.sfx('error'); G.info = 'このターンはもうスキルを使った'; return; }
   if (id === 'swap' && s.swaps <= 0) { AU.sfx('error'); G.info = '〈入れ替え〉はこのウェーブでもう使えない'; return; }
@@ -1569,7 +1570,7 @@ function selectSkill(id) {
 }
 function endTurn() {
   if (!canAct()) return false;
-  G.sel = null; G.pv = null; G.focusId = null; G.info = null;
+  G.sel = null; G.pv = null; G.focusId = null; G.info = null; G.pressInfo = false; G.pressCell = null;
   AU.sfx('turn');
   const prev = G.st;
   const r = resolveEnemyPhase(prev);
@@ -1611,6 +1612,7 @@ function handleResult() {
 function canRewind() { const s = G.st; return canAct() && !s.rewindUsed && (s.skillUsed || s.stepUsed) && !!G.snap; }
 function rewind() {
   if (!canRewind()) { AU.sfx('error'); return false; }
+  G.pressInfo = false; G.pressCell = null;
   const s = cloneState(G.snap);
   s.rewindUsed = true;
   if (s.tut < 0) s.rewindEver = true;
@@ -3249,7 +3251,7 @@ function infoFor(s, x, y) {
   return null;
 }
 function infoText() {
-  const s = G.st;
+  const s = viewState();
   if (!s) return '';
   // 長押し中の説明はプレビューより優先。PC のホバーは、プレビュー対象以外の敵に乗せたときだけ説明を出す
   if (G.pressInfo && G.info) return G.info;
@@ -3274,7 +3276,7 @@ function drawGuide(ctx, L) {
 }
 function drawInfo(ctx, L) {
   const r = L.info, txt = infoText();
-  const warn = txt.indexOf('⚠') === 0;
+  const warn = txt.indexOf('⚠') >= 0;
   if (L.portrait) {
     if (!txt) return;
     rrPath(ctx, r.x, r.y, r.w, r.h, 8); ctx.fillStyle = warn ? 'rgba(60,8,16,0.9)' : 'rgba(6,18,17,0.85)'; ctx.fill();
@@ -3718,9 +3720,6 @@ function drawPartsScreen(ctx) {
     cards = G.offer.map((p, i) => ({ x: x0 + i * (w + gap), y, w, h: ch }));
     y += ch + 14;
   }
-  // マウスで乗せたカードを選択中にする（強調は常に 1 枚だけ）
-  const hm = /^card(\d)$/.exec(UI.hoverBtn || '');
-  if (hm && +hm[1] < n) G.partsSel = +hm[1];
   G.offer.forEach((p, i) => {
     const r = cards[i];
     const off = (1 - Math.min(1, Math.max(0, (G.screenT - i * 0.08) / 0.3))) * 30;
@@ -3874,8 +3873,8 @@ function frame(ts) {
   UI.lastTs = ts;
   UI.t += dt; G.screenT += dt;
   try {
-    updTimers(dt);
-    fxUpdate(dt);
+    // メニュー・遊び方・パーツ一覧を開いている間は、演出と画面遷移のタイマーを止める
+    if (!G.overlay) { updTimers(dt); fxUpdate(dt); }
     render();
   } catch (err) {
     if (typeof console !== 'undefined') console.error(err);
@@ -3895,11 +3894,14 @@ function boardCell(x, y) {
   if (x < B.x || y < B.y || x >= B.x + B.s || y >= B.y + B.s) return null;
   return [Math.floor((x - B.x) / B.cs), Math.floor((y - B.y) / B.cs)];
 }
+// 画面に描いている盤面（敵フェーズ演出中は FX.disp、プレビュー中はスキル実行後の状態）。対象を調べるときに使う
+function viewState() { return FX.disp || (G.pv ? G.pv.res.state : G.st); }
 function boardTap(cx, cy) {
   const s = G.st;
   G.info = null;
   if (!canAct()) {
-    if (s && inB(cx, cy)) { const e = enemyAt(s, cx, cy); G.focusId = e ? e.id : null; G.info = infoFor(s, cx, cy); }
+    const v = viewState();
+    if (v && inB(cx, cy)) { const e = enemyAt(v, cx, cy); G.focusId = e ? e.id : null; G.info = infoFor(v, cx, cy); }
     return;
   }
   G.cursor.x = cx; G.cursor.y = cy;
@@ -3920,9 +3922,10 @@ function boardTap(cx, cy) {
 }
 // ウェーブ開始の帯や準備フェーズの演出中に押されたら、帯を早めに消して演出を飛ばし、操作を受け付ける
 function hurryIntro() {
-  if (G.screen !== 'play' || G.overlay) return;
+  if (G.screen !== 'play' || G.overlay) return false;
   if (G.banner && G.banner.t < G.banner.dur * 0.8) G.banner.t = G.banner.dur * 0.8;
-  if (G.busy && FX.skippable) fastForward();
+  if (G.busy && FX.skippable) { fastForward(); return true; }
+  return false;
 }
 function onDown(e) {
   if (e.cancelable) e.preventDefault();
@@ -3931,7 +3934,8 @@ function onDown(e) {
   if (UI.press && UI.press.id !== e.pointerId && Date.now() - UI.press.t < 4000) return;
   const p = toLocal(e);
   try { UI.cv.setPointerCapture(e.pointerId); } catch (err) { /* 無視 */ }
-  hurryIntro();
+  // 演出を飛ばしたときは、その押下を飛ばすだけに使う（古いボタン状態での空振りや、意図しない移動を防ぐ）
+  if (hurryIntro()) { UI.press = null; clearTimeout(UI.longTimer); return; }
   const b = hitButton(p.x, p.y);
   UI.press = { id: e.pointerId, t: Date.now(), x: p.x, y: p.y, btn: b && b.enabled ? b.id : null, cell: G.overlay ? null : boardCell(p.x, p.y), long: false, moved: false };
   clearTimeout(UI.longTimer);
@@ -3959,7 +3963,7 @@ function onLong() {
   const pr = UI.press;
   if (!pr || pr.moved || !pr.cell) return;
   pr.long = true;
-  const s = G.st;
+  const s = viewState();
   if (!s) return;
   const e = enemyAt(s, pr.cell[0], pr.cell[1]);
   G.focusId = e ? e.id : null;
@@ -3970,14 +3974,20 @@ function onLong() {
 }
 function updateHover(x, y) {
   const b = hitButton(x, y);
+  const prevHover = UI.hoverBtn;
   UI.hoverBtn = b && b.enabled ? b.id : null;
+  // パーツ選択画面：マウスが別のカードに乗ったときだけ選択を移す（矢印キーの選択を上書きしない）
+  if (G.screen === 'parts' && UI.hoverBtn !== prevHover) {
+    const hm = /^card(\d)$/.exec(UI.hoverBtn || '');
+    if (hm && G.offer && +hm[1] < G.offer.length) G.partsSel = +hm[1];
+  }
   let cur = UI.hoverBtn ? 'pointer' : 'default';
   if (G.screen === 'play' && !G.overlay && G.st) {
-    const c = boardCell(x, y), s = G.st;
+    const c = boardCell(x, y), s = G.st, v = viewState();
     if (c) {
       if (G.pressInfo && G.pressCell && (G.pressCell[0] !== c[0] || G.pressCell[1] !== c[1])) G.pressInfo = false;
       G.hoverCell = c;
-      if (!G.pressInfo) { const e = enemyAt(s, c[0], c[1]); G.focusId = e ? e.id : null; G.info = infoFor(s, c[0], c[1]); }
+      if (!G.pressInfo) { const e = enemyAt(v, c[0], c[1]); G.focusId = e ? e.id : null; G.info = infoFor(v, c[0], c[1]); }
       if (canAct() && ((G.sel && skillTargets(s, G.sel).some((q) => q.x === c[0] && q.y === c[1])) || (!G.sel && moveTargets(s).some((m) => m.x === c[0] && m.y === c[1])))) cur = 'pointer';
     } else if (G.hoverCell) {
       G.hoverCell = null;
@@ -3987,6 +3997,8 @@ function updateHover(x, y) {
   UI.cv.style.cursor = cur;
 }
 function tap(x, y) {
+  // 長押しの吹き出しは、次にどこかを押したら消す（ボタン操作でも残さない）
+  G.pressInfo = false; G.pressCell = null;
   const b = hitButton(x, y);
   if (b) {
     if (b.enabled && b.onTap) { if (!/^sk_|^card/.test(b.id)) AU.sfx('click'); b.onTap(); }
@@ -4018,6 +4030,9 @@ function onKey(e) {
   const k = e.key;
   const nav = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' ', 'Enter'].indexOf(k) >= 0;
   if (nav) e.preventDefault();
+  // キーの押しっぱなしによる連続発火は矢印キーだけ受け付ける（決定キーで画面遷移を突き抜けない）
+  if (e.repeat && ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].indexOf(k) < 0) return;
+  G.pressInfo = false; G.pressCell = null;
   if (G.overlay) {
     if (k === 'Escape' && G.overlay !== 'tut') G.overlay = null;
     if (k === 'Enter' || k === ' ') {
