@@ -1,0 +1,935 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>一筆基板</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #0c2a18;
+    touch-action: none; overscroll-behavior: none;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<script>
+'use strict';
+
+// ===== 定数 =====
+const COLS = 6, ROWS = 8;
+const BATTERY_V = 3;               // 電池1個の電圧
+const START_TIME = 60;             // 制限時間（秒）
+const MIN_PATH = 4;                // 回路を閉じるのに必要な配線マス数
+const COMBO_WINDOW = 4;            // コンボ継続の猶予（秒）
+const COMBO_STEP = 0.2, COMBO_MAX = 2.0;
+const SIZE_STEP = 0.25;            // LED 1個増えるごとの倍率
+const PERFECT_MULT = 1.5;
+const LED_TIME_BASE = 1.0, LED_TIME_DECAY = 0.1, LED_TIME_MIN = 0.25;
+const PERFECT_TIME = 1.0, PERFECT_TIME_DECAY = 0.05, PERFECT_TIME_MIN = 0.5;
+const CAP_TIME = 3.0, CAP_TIME_DECAY = 0.15, CAP_TIME_MIN = 1.5;
+const TIME_CAP = 90;               // 残り時間の上限（秒）
+const CIRCUITS_PER_LEVEL = 5;
+const WARN_TIME = 10;
+const EFFECT_DUR = 0.7;
+const CAP_CHANCE = 0.3;            // 補充時にコンデンサが出る確率
+const DFS_DEPTH = 12, DFS_BUDGET = 15000;
+const BEST_KEY = 'hitofude-kiban-best';
+
+// 部品ごとの電圧変化と得点
+const DELTA = { empty: 0, battery: +3, led: -2, rgb: -3, res: -1, cap: 0, hole: 0 };
+const SCORE = { led: 100, rgb: 300 };
+
+// レイアウト（CSS px）
+const HUD_H = 96, SIDE_MARGIN = 26, BOTTOM_MARGIN = 28, CELL_MAX = 100;
+
+// 色
+const COL = {
+  bg: '#0c2a18', board: '#1f6b3a', boardEdge: '#14512a', silk: 'rgba(255,255,255,0.08)',
+  land: '#d8b44a', landHole: '#3a2a10', copper: '#c8743a', copperHi: '#f0a868',
+  text: '#f2f2e8', sub: '#a8c8b0', volt: '#ffe07a', warn: '#ff4a4a',
+  flash: 'rgba(255,60,60,', button: '#d8b44a', buttonText: '#1b2a12',
+};
+const SCALE = [523, 587, 659, 698, 784, 880, 988, 1047, 1175, 1319, 1397, 1568, 1760];
+const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+const KEY_DIRS = {
+  ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0],
+  w: [0, -1], s: [0, 1], a: [-1, 0], d: [1, 0],
+};
+
+// ===== 状態 =====
+const canvas = document.getElementById('cv');
+const ctx = canvas.getContext('2d');
+let W = 0, H = 0, dpr = 1, cell = 50, ox = 0, oy = 0;
+
+let scene = 'title';
+let grid = [];                     // grid[r][c] = 'empty' | 'battery' | ...
+let path = [];                     // [[c, r], ...] path[0] が始点の電池
+let volt = BATTERY_V;
+let score = 0, timeLeft = START_TIME, combo = 0, comboTimer = 0, level = 1;
+let circuits = 0, maxLeds = 0, perfects = 0, newBest = false, resultAt = 0;
+let best = loadBest();
+let dragging = false, lastBlock = null;
+let cursor = { c: 0, r: 0 }, kbMode = false;
+let flashes = [], popups = [], effects = [], toasts = [];
+let buttons = [];
+let clock = 0;
+
+// ===== ユーティリティ =====
+function loadBest() {
+  try { return parseInt(localStorage.getItem(BEST_KEY), 10) || 0; } catch (e) { return 0; }
+}
+function saveBest(v) {
+  try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) { /* 保存できなくても続行 */ }
+}
+const inGrid = (c, r) => c >= 0 && c < COLS && r >= 0 && r < ROWS;
+const center = (c, r) => ({ x: ox + (c + 0.5) * cell, y: oy + (r + 0.5) * cell });
+const isLed = t => t === 'led' || t === 'rgb';
+const tip = () => path[path.length - 1];
+const ledTime = () => Math.max(LED_TIME_MIN, LED_TIME_BASE - LED_TIME_DECAY * (level - 1));
+const perfectTime = () => Math.max(PERFECT_TIME_MIN, PERFECT_TIME - PERFECT_TIME_DECAY * (level - 1));
+const capTime = () => Math.max(CAP_TIME_MIN, CAP_TIME - CAP_TIME_DECAY * (level - 1));
+
+function calcVolt() {
+  let v = BATTERY_V;
+  for (let i = 1; i < path.length; i++) v += DELTA[grid[path[i][1]][path[i][0]]];
+  return v;
+}
+function ledCount() {
+  return path.reduce((n, [c, r]) => n + (isLed(grid[r][c]) ? 1 : 0), 0);
+}
+
+// ===== 盤面の生成・補充 =====
+function targets() {
+  return {
+    hole: Math.min(7, 3 + Math.floor((level - 1) / 2)),
+    battery: 4, led: 8, res: 3,
+    rgb: Math.min(3, 1 + Math.floor((level - 1) / 2)),
+  };
+}
+function countOf(t) {
+  let n = 0;
+  for (const row of grid) for (const v of row) if (v === t) n++;
+  return n;
+}
+function randomEmpty() {
+  const list = [];
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (grid[r][c] === 'empty') list.push({ c, r });
+  return list.length ? list[Math.floor(Math.random() * list.length)] : null;
+}
+// 足りない部品を空きマスに置き、置いた場所を返す
+function placeMissing(capChance) {
+  const placed = [];
+  const tg = targets();
+  for (const t in tg) {
+    for (let d = tg[t] - countOf(t); d > 0; d--) {
+      const e = randomEmpty();
+      if (!e) break;
+      grid[e.r][e.c] = t;
+      placed.push(e);
+    }
+  }
+  if (countOf('cap') === 0 && Math.random() < capChance) {
+    const e = randomEmpty();
+    if (e) { grid[e.r][e.c] = 'cap'; placed.push(e); }
+  }
+  return placed;
+}
+function newBoard() {
+  for (let i = 0; i < 300; i++) {
+    grid = Array.from({ length: ROWS }, () => Array(COLS).fill('empty'));
+    placeMissing(0.5);
+    if (solvable()) return;
+  }
+}
+function refill() {
+  for (let i = 0; i < 40; i++) {
+    const placed = placeMissing(CAP_CHANCE);
+    if (solvable()) return;
+    for (const p of placed) grid[p.r][p.c] = 'empty';
+  }
+  newBoard();
+}
+// LED を1個以上含んで閉じられる回路があるか
+// 反復深化（長さ4→6→…→DFS_DEPTH、格子上の閉路は偶数長）で短い回路から探す
+function solvable() {
+  const seen = grid.map(row => row.map(() => false));
+  const batteries = [];
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) if (grid[r][c] === 'battery') batteries.push([c, r]);
+  for (let limit = MIN_PATH; limit <= DFS_DEPTH; limit += 2) {
+    for (const [sc, sr] of batteries) {
+      let budget = DFS_BUDGET;
+      const dfs = (c, r, v, leds, len) => {
+        if (--budget < 0) return false;
+        for (const [dx, dy] of DIRS) {
+          const nc = c + dx, nr = r + dy;
+          if (!inGrid(nc, nr)) continue;
+          if (nc === sc && nr === sr) {
+            if (len >= MIN_PATH && leds > 0) return true;
+            continue;
+          }
+          if (seen[nr][nc]) continue;
+          // 進んだ先から始点へ戻るのに最低 (距離-1) マス要る。長さ上限を超えるなら枝刈り
+          if (len + Math.abs(nc - sc) + Math.abs(nr - sr) > limit) continue;
+          const t = grid[nr][nc];
+          if (t === 'hole') continue;
+          const nv = v + DELTA[t];
+          if (nv < 0) continue;
+          seen[nr][nc] = true;
+          const ok = dfs(nc, nr, nv, leds + (isLed(t) ? 1 : 0), len + 1);
+          seen[nr][nc] = false;
+          if (ok) return true;
+        }
+        return false;
+      };
+      seen[sr][sc] = true;
+      const ok = dfs(sc, sr, BATTERY_V, 0, 1);
+      seen[sr][sc] = false;
+      if (ok) return true;
+    }
+  }
+  return false;
+}
+
+// ===== 音 =====
+let actx = null;
+function initAudio() {
+  if (!actx) {
+    try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { actx = null; }
+  }
+  if (actx && actx.state !== 'running') {
+    const p = actx.resume();
+    if (p && p.catch) p.catch(() => {});
+  }
+}
+function tone(freq, dur, type = 'sine', vol = 0.12, delay = 0) {
+  // 停止中に予約した音が復帰時にまとめて鳴らないよう、動いていなければ鳴らさない
+  if (!actx || actx.state !== 'running') return;
+  const t = actx.currentTime + delay;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type;
+  o.frequency.value = freq;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.linearRampToValueAtTime(vol, t + 0.005);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(actx.destination);
+  o.start(t);
+  o.stop(t + dur + 0.03);
+}
+function sfxStep(onLed) {
+  const f = SCALE[Math.min(SCALE.length - 1, ledCount())];
+  if (onLed) tone(f, 0.14, 'triangle', 0.16);
+  else tone(f * 2, 0.035, 'square', 0.035);
+}
+const sfxBuzz = () => tone(110, 0.12, 'square', 0.06);
+function sfxChord(perfect) {
+  const notes = perfect ? [523, 659, 784, 988, 1047, 1319] : [523, 659, 784];
+  notes.forEach((f, i) => tone(f, 0.5, 'triangle', 0.1, i * (perfect ? 0.04 : 0.02)));
+  if (perfect) tone(1568, 0.6, 'sine', 0.08, 0.25);
+}
+function sfxEnd() {
+  [784, 659, 523, 392].forEach((f, i) => tone(f, 0.25, 'triangle', 0.12, i * 0.12));
+}
+
+// ===== ゲーム進行 =====
+function startGame() {
+  score = 0; timeLeft = START_TIME; combo = 0; comboTimer = 0; level = 1;
+  circuits = 0; maxLeds = 0; perfects = 0; newBest = false;
+  path = []; volt = BATTERY_V; dragging = false; lastBlock = null;
+  flashes = []; popups = []; effects = []; toasts = [];
+  newBoard();
+  cursor = { c: 0, r: 0 };
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if (grid[r][c] === 'battery' && cursor.c === 0 && cursor.r === 0) cursor = { c, r };
+  }
+  scene = 'play';
+}
+function endGame() {
+  timeLeft = 0;
+  scene = 'result';
+  resultAt = clock;
+  dragging = false;
+  path = []; volt = BATTERY_V;
+  if (score > best) { best = score; newBest = true; saveBest(best); }
+  sfxEnd();
+}
+function discardPath() {
+  path = []; volt = BATTERY_V; lastBlock = null;
+}
+function startPath(c, r) {
+  path = [[c, r]];
+  volt = BATTERY_V;
+  lastBlock = null;
+  cursor = { c, r };
+  sfxStep(false);
+}
+// (c, r) へ1マス進めるかを判定（副作用なし）
+function check(c, r) {
+  if (!path.length || !inGrid(c, r)) return 'out';
+  const n = path.length, [tc, tr] = path[n - 1];
+  if (Math.abs(c - tc) + Math.abs(r - tr) !== 1) return 'out';
+  if (n >= 2 && path[n - 2][0] === c && path[n - 2][1] === r) return 'back';
+  if (c === path[0][0] && r === path[0][1]) return (n >= MIN_PATH && ledCount() > 0) ? 'close' : 'noclose';
+  if (path.some(p => p[0] === c && p[1] === r)) return 'blocked';
+  const t = grid[r][c];
+  if (t === 'hole' || volt + DELTA[t] < 0) return 'blocked';
+  return 'ok';
+}
+function step(c, r) {
+  const res = check(c, r);
+  if (res === 'back') {
+    path.pop(); volt = calcVolt(); lastBlock = null; sfxStep(false);
+  } else if (res === 'ok') {
+    path.push([c, r]); volt = calcVolt(); lastBlock = null; sfxStep(isLed(grid[r][c]));
+  } else if (res === 'close') {
+    closeCircuit();
+  }
+  return res;
+}
+const moved = res => res === 'ok' || res === 'back' || res === 'close';
+// 進めなかったときの合図（同じマスで連続して鳴らさない）
+function blockFx(c, r, res) {
+  if (!inGrid(c, r)) return;
+  const key = c + ',' + r;
+  if (lastBlock === key) return;
+  lastBlock = key;
+  sfxBuzz();
+  flashes.push({ c, r, t: 0.3 });
+  if (res === 'noclose') toast(ledCount() ? `${MIN_PATH}マス以上で閉じられる` : 'LED を通ってから戻ろう');
+}
+// 指の位置のマスへ向かって1マスずつ配線を伸ばす
+function dragTo(tc, tr) {
+  for (let i = 0; i < 30 && path.length; i++) {
+    const [c, r] = tip();
+    const dc = tc - c, dr = tr - r;
+    if (!dc && !dr) return;
+    const h = [c + Math.sign(dc), r], v = [c, r + Math.sign(dr)];
+    const cand = Math.abs(dc) >= Math.abs(dr) ? [h, dr ? v : null] : [v, dc ? h : null];
+    const first = check(cand[0][0], cand[0][1]);
+    if (moved(first)) { step(cand[0][0], cand[0][1]); continue; }
+    // 斜めに動いたときだけ、もう一方の軸も試す（巻き戻しはしない）
+    if (cand[1]) {
+      const second = check(cand[1][0], cand[1][1]);
+      if (second === 'ok' || second === 'close') { step(cand[1][0], cand[1][1]); continue; }
+    }
+    blockFx(cand[0][0], cand[0][1], first);
+    return;
+  }
+}
+function closeCircuit() {
+  const cells = path.map(([c, r]) => ({ c, r, t: grid[r][c] }));
+  let base = 0, leds = 0, caps = 0;
+  for (const p of cells) {
+    if (isLed(p.t)) { base += SCORE[p.t]; leds++; }
+    if (p.t === 'cap') caps++;
+  }
+  const perfect = volt === 0;
+  combo = comboTimer > 0 ? combo + 1 : 0;
+  comboTimer = COMBO_WINDOW;
+  const comboMult = Math.min(COMBO_MAX, 1 + COMBO_STEP * combo);
+  const gain = Math.round(base * (1 + SIZE_STEP * (leds - 1)) * (perfect ? PERFECT_MULT : 1) * comboMult);
+  const addTime = leds * ledTime() + (perfect ? perfectTime() : 0) + caps * capTime();
+  score += gain;
+  timeLeft = Math.min(TIME_CAP, timeLeft + addTime);
+  circuits++;
+  maxLeds = Math.max(maxLeds, leds);
+  if (perfect) perfects++;
+
+  // 演出とポップアップ（位置はマス座標で持つ）
+  effects.push({ cells, t: 0 });
+  const mc = cells.reduce((s, p) => s + p.c, 0) / cells.length;
+  const mr = cells.reduce((s, p) => s + p.r, 0) / cells.length;
+  popups.push({ text: '+' + gain, c: mc, r: mr, t: 0, color: '#fff27a', size: 0.55 });
+  popups.push({ text: `+${addTime.toFixed(1)}秒`, c: mc, r: mr + 0.6, t: 0, color: '#9ff', size: 0.34 });
+  if (perfect) popups.push({ text: 'ぴったり！', c: mc, r: mr - 0.8, t: 0, color: '#ff9ad5', size: 0.5 });
+  if (combo > 0) popups.push({ text: `コンボ ×${comboMult.toFixed(1)}`, c: mc, r: mr + 1.1, t: 0, color: '#ffc36a', size: 0.32 });
+  sfxChord(perfect);
+
+  // 使った部品を消して補充
+  for (const p of cells) grid[p.r][p.c] = 'empty';
+  cursor = { c: cells[0].c, r: cells[0].r };
+  discardPath();
+  const oldLevel = level;
+  level = 1 + Math.floor(circuits / CIRCUITS_PER_LEVEL);
+  if (level > oldLevel) toast(`レベル ${level}！`);
+  refill();
+}
+function toast(text) {
+  toasts = [{ text, t: 1.3 }];
+}
+
+function update(dt) {
+  clock += dt;
+  if (scene === 'play') {
+    timeLeft -= dt;
+    comboTimer -= dt;
+    if (comboTimer <= 0) { comboTimer = 0; combo = 0; }
+    if (timeLeft <= 0) endGame();
+  }
+  for (const f of flashes) f.t -= dt;
+  flashes = flashes.filter(f => f.t > 0);
+  for (const p of popups) p.t += dt;
+  popups = popups.filter(p => p.t < 1.1);
+  for (const e of effects) e.t += dt;
+  effects = effects.filter(e => e.t < EFFECT_DUR);
+  for (const t of toasts) t.t -= dt;
+  toasts = toasts.filter(t => t.t > 0);
+}
+
+// ===== 入力 =====
+function pointerPos(e) {
+  const b = canvas.getBoundingClientRect();
+  return { x: e.clientX - b.left, y: e.clientY - b.top };
+}
+function hitButton(p) {
+  for (const b of buttons) {
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { b.action(); return true; }
+  }
+  return false;
+}
+// 操作中の指だけを受け付ける（2本目の指は無視）
+let activePointerId = null;
+function beginDrag(e) {
+  dragging = true;
+  activePointerId = e.pointerId;
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* 取れなくても続ける */ }
+}
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  initAudio();
+  if (dragging && activePointerId !== null && e.pointerId !== activePointerId) return;
+  kbMode = false;
+  const p = pointerPos(e);
+  if (scene !== 'play') { hitButton(p); return; }
+  const c = Math.floor((p.x - ox) / cell), r = Math.floor((p.y - oy) / cell);
+  const onBattery = inGrid(c, r) && grid[r][c] === 'battery';
+  if (path.length) {
+    const [tc, tr] = tip();
+    const onTip = c === tc && r === tr;
+    // 先端以外の電池を押したら新しく始める
+    if (onBattery && !onTip) {
+      startPath(c, r);
+      beginDrag(e);
+      return;
+    }
+    // 先端（またはそのすぐ近く）を押したら続きから
+    const t = center(tc, tr);
+    if (onTip || Math.hypot(p.x - t.x, p.y - t.y) < cell * 0.55) {
+      beginDrag(e);
+      return;
+    }
+  }
+  if (onBattery) {
+    startPath(c, r);
+    beginDrag(e);
+    return;
+  }
+  discardPath();
+});
+canvas.addEventListener('pointermove', e => {
+  if (e.pointerId !== activePointerId) return;
+  if (!dragging || scene !== 'play' || !path.length) return;
+  const p = pointerPos(e);
+  const c = Math.max(0, Math.min(COLS - 1, Math.floor((p.x - ox) / cell)));
+  const r = Math.max(0, Math.min(ROWS - 1, Math.floor((p.y - oy) / cell)));
+  dragTo(c, r);
+});
+const endDrag = e => {
+  if (e.pointerId !== activePointerId) return;
+  dragging = false; activePointerId = null; lastBlock = null;
+};
+canvas.addEventListener('pointerup', e => { initAudio(); endDrag(e); });
+canvas.addEventListener('pointercancel', endDrag);
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+window.addEventListener('keydown', e => {
+  initAudio();
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  const isOk = k === ' ' || k === 'Enter';
+  if (scene !== 'play') {
+    if (isOk) {
+      e.preventDefault();
+      if (scene === 'title' || clock - resultAt > 0.5) startGame();
+    } else if (k === 'Escape' && scene === 'result' && clock - resultAt > 0.5) {
+      scene = 'title';
+    }
+    return;
+  }
+  const dir = KEY_DIRS[k];
+  if (dir) {
+    e.preventDefault();
+    kbMode = true;
+    if (path.length) {
+      const [c, r] = tip();
+      const nc = c + dir[0], nr = r + dir[1];
+      lastBlock = null;
+      const res = step(nc, nr);
+      if (res === 'close') cursor = { c: nc, r: nr };
+      else if (!moved(res)) blockFx(nc, nr, res);
+      if (path.length) cursor = { c: tip()[0], r: tip()[1] };
+    } else {
+      cursor.c = Math.max(0, Math.min(COLS - 1, cursor.c + dir[0]));
+      cursor.r = Math.max(0, Math.min(ROWS - 1, cursor.r + dir[1]));
+    }
+  } else if (isOk) {
+    e.preventDefault();
+    kbMode = true;
+    if (!path.length && grid[cursor.r][cursor.c] === 'battery') startPath(cursor.c, cursor.r);
+  } else if (k === 'Escape') {
+    discardPath();
+  }
+});
+
+// ===== 描画ヘルパー =====
+function rrect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function circle(x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+}
+function text(str, x, y, size, color, weight = 'bold', align = 'center') {
+  ctx.font = `${weight} ${Math.round(size)}px sans-serif`;
+  ctx.fillStyle = color;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+}
+function label(str, x, y, s) {
+  const fs = Math.max(10, s * 0.2);
+  ctx.font = `bold ${Math.round(fs)}px sans-serif`;
+  const w = ctx.measureText(str).width + fs * 0.6;
+  const lx = x + s * 0.28 - w / 2, ly = y - s * 0.36 - fs * 0.6;
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  rrect(lx, ly, w, fs * 1.2, fs * 0.4);
+  ctx.fill();
+  text(str, lx + w / 2, ly + fs * 0.62, fs, '#fff');
+}
+function button(label, x, y, w, h, action) {
+  ctx.fillStyle = COL.button;
+  rrect(x, y, w, h, h * 0.3);
+  ctx.fill();
+  text(label, x + w / 2, y + h / 2, h * 0.42, COL.buttonText);
+  buttons.push({ x, y, w, h, action });
+}
+
+// 部品の描画。dim=暗く表示、lit=点灯
+function drawPart(t, x, y, s, dim, lit) {
+  ctx.save();
+  if (dim) ctx.globalAlpha *= 0.35;
+  ctx.lineWidth = Math.max(1.5, s * 0.04);
+  switch (t) {
+    case 'battery': {
+      const r = s * 0.36;
+      const g = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.1, x, y, r);
+      g.addColorStop(0, '#f4f7fa');
+      g.addColorStop(1, '#8d99a3');
+      ctx.fillStyle = g;
+      circle(x, y, r); ctx.fill();
+      ctx.strokeStyle = '#5d6870'; ctx.stroke();
+      text('+', x, y - r * 0.25, s * 0.3, '#3a434a');
+      text('3V', x, y + r * 0.42, s * 0.18, '#3a434a');
+      break;
+    }
+    case 'led': {
+      ctx.strokeStyle = '#ccc';
+      ctx.beginPath();
+      ctx.moveTo(x - s * 0.08, y + s * 0.1); ctx.lineTo(x - s * 0.08, y + s * 0.34);
+      ctx.moveTo(x + s * 0.08, y + s * 0.1); ctx.lineTo(x + s * 0.08, y + s * 0.3);
+      ctx.stroke();
+      if (lit) { ctx.shadowColor = '#ff3030'; ctx.shadowBlur = s * 0.6; }
+      ctx.fillStyle = lit ? '#ff8a7a' : '#c8232a';
+      ctx.beginPath();
+      ctx.arc(x, y - s * 0.04, s * 0.2, Math.PI, 0);
+      ctx.lineTo(x + s * 0.2, y + s * 0.12);
+      ctx.lineTo(x - s * 0.2, y + s * 0.12);
+      ctx.closePath(); ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      circle(x - s * 0.07, y - s * 0.1, s * 0.05); ctx.fill();
+      if (!lit) label('2V', x, y, s);
+      break;
+    }
+    case 'rgb': {
+      const r = s * 0.24;
+      const cols = lit ? ['#ff8a8a', '#9cff9c', '#9cc4ff'] : ['#e33', '#3b3', '#37e'];
+      if (lit) { ctx.shadowColor = '#fff'; ctx.shadowBlur = s * 0.6; }
+      cols.forEach((cl, i) => {
+        ctx.fillStyle = cl;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.arc(x, y, r, -Math.PI / 2 + i * Math.PI * 2 / 3, -Math.PI / 2 + (i + 1) * Math.PI * 2 / 3);
+        ctx.closePath(); ctx.fill();
+      });
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = '#fff';
+      circle(x, y, r); ctx.stroke();
+      if (!lit) label('3V', x, y, s);
+      break;
+    }
+    case 'res': {
+      ctx.strokeStyle = '#bbb';
+      ctx.beginPath(); ctx.moveTo(x - s * 0.4, y); ctx.lineTo(x + s * 0.4, y); ctx.stroke();
+      ctx.fillStyle = '#e6cf9a';
+      rrect(x - s * 0.25, y - s * 0.11, s * 0.5, s * 0.22, s * 0.08); ctx.fill();
+      ['#7a4a1e', '#222', '#d33'].forEach((cl, i) => {
+        ctx.fillStyle = cl;
+        ctx.fillRect(x - s * 0.14 + i * s * 0.1, y - s * 0.11, s * 0.05, s * 0.22);
+      });
+      label('1V', x, y, s);
+      break;
+    }
+    case 'cap': {
+      ctx.strokeStyle = '#bbb';
+      ctx.beginPath(); ctx.moveTo(x, y + s * 0.2); ctx.lineTo(x, y + s * 0.38); ctx.stroke();
+      ctx.fillStyle = '#2f6fd8';
+      rrect(x - s * 0.16, y - s * 0.26, s * 0.32, s * 0.46, s * 0.06); ctx.fill();
+      ctx.fillStyle = '#9cc0ff';
+      ctx.fillRect(x + s * 0.06, y - s * 0.26, s * 0.06, s * 0.46);
+      label('+3秒', x, y, s);
+      break;
+    }
+    case 'hole': {
+      ctx.fillStyle = '#c9c9c9';
+      circle(x, y, s * 0.32); ctx.fill();
+      ctx.fillStyle = '#06110a';
+      circle(x, y, s * 0.21); ctx.fill();
+      break;
+    }
+  }
+  ctx.restore();
+}
+
+// ===== 描画 =====
+function drawBoard() {
+  const pad = cell * 0.22;
+  ctx.fillStyle = COL.boardEdge;
+  rrect(ox - pad - 3, oy - pad - 3, COLS * cell + pad * 2 + 6, ROWS * cell + pad * 2 + 6, cell * 0.2);
+  ctx.fill();
+  ctx.fillStyle = COL.board;
+  rrect(ox - pad, oy - pad, COLS * cell + pad * 2, ROWS * cell + pad * 2, cell * 0.18);
+  ctx.fill();
+  // シルクの格子線
+  ctx.strokeStyle = COL.silk;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let c = 0; c < COLS; c++) { const x = ox + (c + 0.5) * cell; ctx.moveTo(x, oy); ctx.lineTo(x, oy + ROWS * cell); }
+  for (let r = 0; r < ROWS; r++) { const y = oy + (r + 0.5) * cell; ctx.moveTo(ox, y); ctx.lineTo(ox + COLS * cell, y); }
+  ctx.stroke();
+  // ランド
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const { x, y } = center(c, r);
+    ctx.fillStyle = COL.land;
+    circle(x, y, cell * 0.15); ctx.fill();
+    ctx.fillStyle = COL.landHole;
+    circle(x, y, cell * 0.055); ctx.fill();
+  }
+  drawWire();
+  // 部品
+  const inPath = new Set(path.map(p => p[0] + ',' + p[1]));
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const t = grid[r][c];
+    if (t === 'empty') continue;
+    const { x, y } = center(c, r);
+    const dim = scene === 'play' && !inPath.has(c + ',' + r) && volt + DELTA[t] < 0;
+    drawPart(t, x, y, cell, dim, false);
+  }
+  // 始点の電池と先端の目印
+  if (path.length) {
+    const s = center(...path[0]);
+    ctx.strokeStyle = '#ffe07a';
+    ctx.lineWidth = 3;
+    circle(s.x, s.y, cell * 0.44); ctx.stroke();
+    const t = center(...tip());
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.lineWidth = 2.5;
+    circle(t.x, t.y, cell * (0.3 + 0.04 * Math.sin(clock * 8))); ctx.stroke();
+  }
+  // 進めなかったマスを赤く
+  for (const f of flashes) {
+    const { x, y } = center(f.c, f.r);
+    ctx.fillStyle = COL.flash + (f.t / 0.3 * 0.55) + ')';
+    rrect(x - cell * 0.45, y - cell * 0.45, cell * 0.9, cell * 0.9, cell * 0.15);
+    ctx.fill();
+  }
+  // キーボードのカーソル
+  if (kbMode && scene === 'play') {
+    const { x, y } = center(cursor.c, cursor.r);
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    rrect(x - cell * 0.47, y - cell * 0.47, cell * 0.94, cell * 0.94, cell * 0.12);
+    ctx.stroke();
+    ctx.restore();
+  }
+  drawEffects();
+}
+function drawWire() {
+  if (!path.length) return;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  const trace = (w, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    path.forEach(([c, r], i) => {
+      const { x, y } = center(c, r);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    if (path.length === 1) { const { x, y } = center(...path[0]); ctx.lineTo(x + 0.01, y); }
+    ctx.stroke();
+  };
+  trace(cell * 0.17, COL.copper);
+  trace(cell * 0.05, COL.copperHi);
+}
+function drawEffects() {
+  for (const ef of effects) {
+    const p = ef.t / EFFECT_DUR;
+    const pts = ef.cells.map(q => center(q.c, q.r));
+    pts.push(pts[0]);
+    // 光る配線
+    ctx.save();
+    ctx.globalAlpha = 1 - p;
+    ctx.strokeStyle = '#ffd27a';
+    ctx.lineWidth = cell * 0.14;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    pts.forEach((q, i) => (i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y)));
+    ctx.stroke();
+    ctx.restore();
+    // 一周する光の粒（前半）
+    const runP = Math.min(1, ef.t / (EFFECT_DUR * 0.55));
+    if (runP < 1) {
+      const segs = pts.length - 1;
+      const f = runP * segs, i = Math.floor(f), k = f - i;
+      const a = pts[i], b = pts[Math.min(i + 1, segs)];
+      const x = a.x + (b.x - a.x) * k, y = a.y + (b.y - a.y) * k;
+      ctx.save();
+      ctx.shadowColor = '#fff';
+      ctx.shadowBlur = cell * 0.5;
+      ctx.fillStyle = '#fff';
+      circle(x, y, cell * 0.12); ctx.fill();
+      ctx.restore();
+    }
+    // LED が一斉に光って消える（後半）
+    const litA = p < 0.45 ? 0.35 : Math.min(1, (1 - p) / 0.3);
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, litA);
+    for (const q of ef.cells) {
+      if (!isLed(q.t)) continue;
+      const { x, y } = center(q.c, q.r);
+      drawPart(q.t, x, y, cell, false, p >= 0.45);
+    }
+    ctx.restore();
+  }
+}
+function drawPopups() {
+  for (const p of popups) {
+    const { x, y } = center(p.c, p.r);
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, 1 - p.t / 1.1);
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.font = `bold ${Math.round(cell * p.size)}px sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const yy = y - p.t * cell * 0.8;
+    ctx.strokeText(p.text, x, yy);
+    ctx.fillStyle = p.color;
+    ctx.fillText(p.text, x, yy);
+    ctx.restore();
+  }
+  for (const t of toasts) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, t.t / 0.3);
+    const y = oy + cell * 0.3;
+    const fs = Math.min(20, W / 18);
+    ctx.font = `bold ${fs}px sans-serif`;
+    const w = ctx.measureText(t.text).width + 24;
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    rrect(W / 2 - w / 2, y - fs * 0.9, w, fs * 1.8, fs * 0.5);
+    ctx.fill();
+    text(t.text, W / 2, y, fs, '#fff');
+    ctx.restore();
+  }
+}
+// 先端の上（画面外に出るなら横）に残り電圧の吹き出し
+function drawBubble() {
+  if (!path.length || scene !== 'play') return;
+  const t = center(...tip());
+  const fs = Math.max(13, cell * 0.3);
+  const bw = fs * 2.6, bh = fs * 1.5;
+  let bx = t.x - bw / 2, by = t.y - cell * 0.85 - bh;
+  if (by < HUD_H + 4) {
+    bx = t.x + cell * 0.6;
+    if (bx + bw > W - 4) bx = t.x - cell * 0.6 - bw;
+    by = t.y - bh / 2;
+  }
+  bx = Math.max(4, Math.min(W - bw - 4, bx));
+  by = Math.max(4, Math.min(H - bh - 4, by));
+  ctx.fillStyle = 'rgba(10,20,10,0.85)';
+  rrect(bx, by, bw, bh, bh * 0.35);
+  ctx.fill();
+  ctx.strokeStyle = COL.volt;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  text(volt + 'V', bx + bw / 2, by + bh / 2, fs, volt === 0 ? '#ff9ad5' : COL.volt);
+}
+function drawHUD() {
+  const fsBig = Math.min(32, W / 12);
+  text('SCORE', 16, 18, 12, COL.sub, 'bold', 'left');
+  text(String(score), 16, 46, fsBig * 0.85, COL.text, 'bold', 'left');
+  const warn = timeLeft <= WARN_TIME && scene === 'play';
+  const blinkOn = !warn || Math.sin(clock * 10) > -0.3;
+  text('残り時間', W / 2, 18, 12, COL.sub);
+  if (blinkOn) text(Math.max(0, timeLeft).toFixed(1), W / 2, 46, fsBig, warn ? COL.warn : COL.text);
+  text('残り電圧', W - 16, 18, 12, COL.sub, 'bold', 'right');
+  text(`残り ${volt}V`, W - 16, 46, fsBig * 0.85, volt === 0 && path.length ? '#ff9ad5' : COL.volt, 'bold', 'right');
+  // コンボバー
+  const bx = 16, by = 70, bw = W - 32 - 60, bh = 14;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  rrect(bx, by, bw, bh, 7); ctx.fill();
+  if (comboTimer > 0) {
+    ctx.fillStyle = '#ffb347';
+    rrect(bx, by, Math.max(bh, bw * comboTimer / COMBO_WINDOW), bh, 7); ctx.fill();
+  }
+  const mult = Math.min(COMBO_MAX, 1 + COMBO_STEP * combo);
+  text(`コンボ ×${mult.toFixed(1)}`, bx + 8, by + bh / 2 + 1, 11, '#fff', 'bold', 'left');
+  text(`Lv ${level}`, W - 16, by + bh / 2, 15, COL.text, 'bold', 'right');
+}
+function drawTitle() {
+  const cx = W / 2;
+  // 低い画面（横向きスマホなど）では余白と文字を縮め、最下部の案内まで画面内に収める
+  // 縮めない場合、タイトル中心から案内の下端まで約 420px
+  const k = Math.max(0.5, Math.min(1, (H - 10) / 460));
+  let y = Math.max(36 * k, Math.min(Math.max(70, H * 0.17), H - 10 - 420 * k));
+  const ts = Math.min(52, W / 7) * k;
+  text('一筆基板', cx, y, ts, '#ffe07a');
+  y += ts * 0.9;
+  text('ひとふできばん', cx, y, 16 * k, COL.sub);
+  y += 48 * k;
+  const fs = Math.min(17, (W - 32) / 23) * Math.max(0.75, k);
+  const rules = [
+    '電池からなぞって同じ電池に戻ると回路が閉じる',
+    'LED は 2V、電池を通ると +3V',
+    '残り 0V で閉じるとぴったりボーナス',
+  ];
+  for (const r of rules) { text(r, cx, y, fs, COL.text, 'normal'); y += fs * 2 * k; }
+  y += 10 * k;
+  // 部品の見本
+  const s = Math.min(56, W / 7) * k;
+  const samples = [['battery', '電池+3V'], ['led', 'LED'], ['rgb', 'RGB'], ['res', '抵抗'], ['cap', '+3秒']];
+  samples.forEach(([t, name], i) => {
+    const x = cx + (i - 2) * s * 1.15;
+    drawPart(t, x, y + s * 0.5, s, false, false);
+    text(name, x, y + s * 1.15, 11, COL.sub);
+  });
+  y += s * 1.6;
+  text(`ハイスコア ${best}`, cx, y, 18 * Math.max(0.75, k), COL.volt);
+  y += 34 * k;
+  const bw = Math.min(240, W - 80), bh = Math.max(44, 58 * k);
+  button('スタート', cx - bw / 2, y, bw, bh, startGame);
+  text('PC：矢印/WASD で移動・Space で開始・Esc で取り消し', cx, y + bh + 26 * k, Math.min(12, W / 32), COL.sub, 'normal');
+}
+function drawResult() {
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, W, H);
+  // 低い画面ではパネルごと縮めて、ボタンを画面内に収める
+  const s = Math.max(0.6, Math.min(1, (H - 20) / 360));
+  const pw = Math.min(340, W - 40), ph = 360 * s;
+  const px = (W - pw) / 2, py = Math.max(10, (H - ph) / 2);
+  ctx.fillStyle = '#163f24';
+  rrect(px, py, pw, ph, 18); ctx.fill();
+  ctx.strokeStyle = COL.land; ctx.lineWidth = 2; ctx.stroke();
+  const cx = W / 2;
+  const fs = Math.max(0.75, s);
+  text('タイムアップ', cx, py + 36 * s, 22 * fs, COL.sub);
+  text(String(score), cx, py + 86 * s, 44 * s, '#ffe07a');
+  if (newBest) text('ハイスコア更新！', cx, py + 124 * s, 18 * fs, '#ff9ad5');
+  else text(`ハイスコア ${best}`, cx, py + 124 * s, 16 * fs, COL.sub);
+  const rows = [['閉じた回路', circuits], ['一番大きい回路', `LED ${maxLeds}個`], ['ぴったり', `${perfects}回`]];
+  rows.forEach(([k, v], i) => {
+    const y = py + (166 + i * 30) * s;
+    text(k, px + 30, y, 16 * fs, COL.text, 'normal', 'left');
+    text(String(v), px + pw - 30, y, 16 * fs, COL.text, 'bold', 'right');
+  });
+  const ready = clock - resultAt > 0.5;
+  const bw = (pw - 60) / 2, bh = Math.max(40, 52 * s), by = py + ph - bh - 24 * s;
+  ctx.save();
+  if (!ready) ctx.globalAlpha = 0.5;
+  button('もう一回', px + 20, by, bw, bh, () => { if (clock - resultAt > 0.5) startGame(); });
+  button('タイトル', px + 40 + bw, by, bw, bh, () => { if (clock - resultAt > 0.5) scene = 'title'; });
+  ctx.restore();
+}
+function draw() {
+  buttons = [];
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = COL.bg;
+  ctx.fillRect(0, 0, W, H);
+  if (scene === 'title') { drawTitle(); return; }
+  drawBoard();
+  drawPopups();
+  drawBubble();
+  drawHUD();
+  if (scene === 'result') drawResult();
+}
+
+// ===== 画面サイズ =====
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  dpr = Math.min(3, window.devicePixelRatio || 1);
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  const availH = H - HUD_H - BOTTOM_MARGIN;
+  // drawBoard の外枠（片側 cell*0.22 + 縁3px）を見込んで、外枠ごと収める
+  const FRAME = 0.6, EDGE = 6;
+  cell = Math.max(20, Math.min((W - SIDE_MARGIN * 2 - EDGE) / (COLS + FRAME), (availH - EDGE) / (ROWS + FRAME), CELL_MAX));
+  ox = (W - COLS * cell) / 2;
+  oy = HUD_H + (availH - ROWS * cell) / 2;
+}
+window.addEventListener('resize', resize);
+
+// ===== テスト用の口 =====
+// grid は grid[r][c]（行ごと）の2次元配列
+window.HK = {
+  state: () => ({
+    scene, score, timeLeft, volt, combo, level,
+    path: path.map(p => [p[0], p[1]]),
+    grid: grid.map(row => row.slice()),
+  }),
+  cellToClient: (c, r) => {
+    const b = canvas.getBoundingClientRect();
+    const p = center(c, r);
+    return { x: b.left + p.x, y: b.top + p.y };
+  },
+};
+
+// ===== メインループ =====
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+resize();
+newBoard();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
