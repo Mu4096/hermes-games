@@ -169,7 +169,7 @@
     <div class="how">
       ① ショップでスイッチを選び、3×3 のキーに差し込む<br>
       ② キーを押すと信号が隣へ連鎖して得点。1ターン3打鍵<br>
-      ③ 4打鍵目からオーバークロック。倍率↑、発熱10超で焼損（得点半分）
+      ③ 4打鍵目からオーバークロック。倍率↑、発熱が上限を超えると焼損（得点半分）
     </div>
     <p>全8ターン。ノルマ未達で終了<br>PC：QWE/ASD/ZXC・Enter・1/2/3</p>
     <button id="btnTitleStart" class="btn main">スタート</button>
@@ -197,7 +197,7 @@
 'use strict';
 // ===== 定数 =====
 const TURNS = 8;
-const QUOTAS = [30, 70, 130, 220, 350, 520, 750, 1000];
+const QUOTAS = [30, 60, 100, 160, 240, 340, 460, 620];
 const FREE_PRESSES = 3;        // 発熱なしで打てる回数
 const HEAT_MAX = 14;           // これを超えると焼損
 const HEAT_WARN = HEAT_MAX * 0.7; // これを超えると赤く震える（上限の7割）
