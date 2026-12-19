@@ -350,7 +350,7 @@ function renderPred() {
   if (S.scene === 'play' && !S.touchMode && S.presses >= FREE_PRESSES) {
     const i = S.hover >= 0 ? S.hover : S.lastKey;
     if (i >= 0 && S.board[i]) {
-      const h = Math.max(1, evalPress(S.board, i, S.presses + 1).heat); // finishPress と同じく最低+1
+      const h = Math.max(1, evalPress(S.board, i, S.presses + 1).heat) + (S.presses + 1 - FREE_PRESSES); // finishPress と同じく最低+1
       text = `次の打鍵の予想発熱：${h}〜${h + NOISE_MAX}`;
     }
   }
@@ -590,7 +590,7 @@ function finishPress(i, r, n) {
   if (n > FREE_PRESSES) {
     const nz = Math.floor(Math.random() * (NOISE_MAX + 1));
     // 静音軸の冷却は合計の中で効くが、1打鍵で必ず+1以上溜まる（無限OC防止）
-    S.heat += Math.max(1, r.heat) + nz;
+    S.heat += Math.max(1, r.heat) + (n - FREE_PRESSES) + nz; // OCが続くほど基礎発熱が増える
     if (S.heat > HEAT_MAX) {
       S.turnScore = Math.floor(S.turnScore / 2);
       sfxBurn(); sparks(); restartClass(app, 'shake');
