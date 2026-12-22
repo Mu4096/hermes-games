@@ -30,7 +30,7 @@ const TAU = Math.PI * 2, DEG = Math.PI / 180;
 const PAPER = '#f4f1ea', INK = '#111', MARGIN = '#2b2b2b', RED = '#c0392b', GREY = '#bbb';
 
 // 自機
-const GRAVITY = 700, MAX_FALL = 520;
+const GRAVITY = 600, MAX_FALL = 460;
 const START_X = 200, START_Y = 200, START_NOGRAV = 0.8;
 const PLAYER_R = 10, MAX_CHARGES = 2;
 const DASH_LEN = 230, DASH_TIME = 0.14, BOUNCE_VY = -260;
@@ -38,7 +38,7 @@ const LIVES = 3, RESPAWN_INV = 1.5, RESPAWN_NOGRAV = 0.8;
 const BLOCK_PUSH = 6, BLOCK_INV = 0.3, BLOCK_KNOCK = 180, BLOCK_DRAG = 5; // 盾に止められたときの押し戻し(px)・無敵(秒)・反発の速さ・横の減衰
 
 // 斬撃の線
-const SLASH_LIFE = 2.5, SLASH_MAX = 4, SLASH_W = 7;
+const SLASH_LIFE = 3.0, SLASH_MAX = 4, SLASH_W = 7;
 const CROSS_MIN_T = 0.05;          // 新しい線の始点付近の交差は無視（直前の線の終点との接触対策）
 
 // 操作
